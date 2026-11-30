@@ -112,10 +112,10 @@ function stockStatus(instance: Instance): StatusBadge | undefined {
     + '实际启动以平台开机回执为准。'
 
   if (stock.spec_available === false) {
-    return { label: `${poolStatus} · 本规格可用 0 台 · 暂不可有卡开机`, type: 'warning', title }
+    return { label: `${poolStatus} · 本规格可用 0 台 · 暂不可开机`, type: 'warning', title }
   }
   if (stock.spec_available === true && !newerShortPool) {
-    return { label: `${poolStatus} · 本规格至少可用 1 台 · 当前可有卡开机`, type: 'success', title }
+    return { label: `${poolStatus} · 本规格至少可用 1 台 · 当前可开机`, type: 'success', title }
   }
   const specStatus = stock.required_cards === null && instance.gpu === 0 ? '原有卡规格未读到' : '规格余量待确认'
   return { label: `${poolStatus} · ${specStatus} · 开机待确认`, type: 'info', title }

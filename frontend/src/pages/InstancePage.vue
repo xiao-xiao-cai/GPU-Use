@@ -92,26 +92,30 @@ function instanceStatus(instance: Instance): StatusBadge {
   return { label: '已关机', type: 'info' }
 }
 
-function stockStatus(instance: Instance): StatusBadge | undefined {
+function stockStatus(instance: Instance): { poolLabel?: string; check: StatusBadge } | undefined {
   const stock = instance.stock
   if (instance.state !== 'Stopped' || instance.active_operation || !stock) return
+  if (staleSnapshot.value) return { check: { label: '库存待更新', type: 'info' } }
+
   const pool = stock.pool === 'spot' ? '抢占池' : stock.pool === 'exclusive' ? '普通池' : '资源池'
-  const title = pool + '更新时间 ' + timeLabel(stock.provider_updated_at)
-    + (stock.uses_saved_spec ? ' · 按上次有卡规格检查' : '')
-    + (stock.spec_checked_at ? ' · 开机检查时间 ' + timeLabel(stock.spec_checked_at) : '')
-  if (staleSnapshot.value || stock.state === 'stale') return { label: '库存待更新', type: 'info', title }
-  if (stock.state === 'unsupported') return { label: '暂无此类库存', type: 'info', title }
   const remaining = stock.state === 'known' ? stock.remaining_cards : null
-  if (remaining === 0) return { label: '暂时无卡 · 池余 0 张', type: 'warning', title }
-  const prefix = remaining === null ? '' : `当前有卡 · 池余 ${remaining} 张 · `
-  if (stock.spec_available === false || (remaining !== null && stock.required_cards !== null && remaining < stock.required_cards)) {
-    return { label: prefix + '暂不能有卡开机', type: 'warning', title }
+  const poolStatus = remaining !== null ? `${pool}余 ${remaining} 张`
+    : stock.state === 'unsupported' ? `${pool}暂无余量数据` : `${pool}余量待更新`
+  const poolLabel = poolStatus + (stock.provider_updated_at ? ` · ${timeLabel(stock.provider_updated_at)}` : '')
+
+  let check: StatusBadge
+  if (stock.spec_available === true) {
+    check = { label: '实例规格预检通过', type: 'success' }
+  } else if (stock.spec_available === false) {
+    check = { label: '实例规格预检容量不足', type: 'warning' }
+  } else if (stock.required_cards === null && instance.gpu === 0) {
+    check = { label: '原有卡规格未读到', type: 'info' }
+  } else {
+    check = { label: '实例规格预检待确认', type: 'info' }
   }
-  if (stock.spec_available === true) return { label: prefix + '可有卡开机', type: 'success', title }
-  if (prefix && stock.required_cards === null && instance.gpu === 0) {
-    return { label: prefix + '原有卡规格未读到', type: 'info', title }
-  }
-  return { label: prefix ? prefix + '有卡开机待确认' : '库存待更新', type: 'info', title }
+  if (stock.spec_checked_at) check.label += ` · ${timeLabel(stock.spec_checked_at)}`
+  check.title = (stock.uses_saved_spec ? '按上次有卡规格预检。' : '') + '能否启动以平台开机回执为准。'
+  return { poolLabel, check }
 }
 
 function jupyterConnection(instance: Instance) {
@@ -250,9 +254,10 @@ onMounted(() => {
                     <strong>{{ instance.gpu_model || 'GPU 型号未知' }}<span v-if="instance.gpu && instance.gpu > 0"> × {{ instance.gpu }}</span></strong>
                     <span v-if="schedule" class="overview-instance-schedule">{{ schedule }}</span>
                   </div>
-                  <ElTag v-if="stock" :type="stock.type" :title="stock.title" effect="light" size="small" class="overview-instance-stock">
-                    {{ stock.label }}
-                  </ElTag>
+                  <div v-if="stock" class="overview-instance-stock">
+                    <span v-if="stock.poolLabel" class="muted">{{ stock.poolLabel }}</span>
+                    <ElTag :type="stock.check.type" :title="stock.check.title" effect="light" size="small">{{ stock.check.label }}</ElTag>
+                  </div>
                   <div class="overview-connections">
                     <ElButton v-if="connection.href" tag="a" type="primary" :href="connection.href" target="_blank" rel="noopener noreferrer">
                       {{ connection.label }} <TopRight class="overview-external-icon" aria-hidden="true" />
@@ -367,7 +372,8 @@ onMounted(() => {
 .overview-instance-gpu { flex-wrap: wrap; align-items: baseline; margin-top: 4px; font-family: var(--mono); overflow-wrap: anywhere; }
 .overview-instance-gpu strong { font-weight: 650; }
 .overview-instance-schedule { color: var(--warning); font-size: .8rem; }
-.overview-instance-stock { max-width: 100%; height: auto; min-height: 20px; margin-top: 6px; padding-block: 2px; line-height: 1.35; white-space: normal; }
+.overview-instance-stock { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 6px; font-size: .8rem; }
+.overview-instance-stock :deep(.el-tag) { max-width: 100%; height: auto; min-height: 20px; padding-block: 2px; line-height: 1.35; white-space: normal; }
 .overview-connections {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);

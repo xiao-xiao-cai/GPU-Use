@@ -1,7 +1,7 @@
 name: gpu-console
 
 x-runtime: &runtime
-  image: ${GPU_IMAGE:-gpu-console:0.30.4}
+  image: ${GPU_IMAGE:-gpu-console:0.30.5}
   restart: on-failure
   read_only: true
   security_opt:

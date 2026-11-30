@@ -455,7 +455,7 @@ wheels = [
 
 [[package]]
 name = "gpu-console"
-version = "0.30.4"
+version = "0.30.5"
 source = { editable = "." }
 dependencies = [
     { name = "alibabacloud-dm20151123" },

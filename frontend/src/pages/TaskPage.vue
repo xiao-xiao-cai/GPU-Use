@@ -6,7 +6,7 @@ import {
   notificationHref, query, request, requestId, type AutomationRule, type Channel, type Instance, type Run,
   type Schedule, type Task, type TaskTrashAction, type TaskView, type Template,
 } from '../api/client'
-import { awaitingInstanceReview, errorMessage, instanceLabels, reviewingShutdown, timeLabel } from '../display'
+import { awaitingInstanceReview, errorMessage, instanceLabels, reviewingShutdown, runDetail, runStatus, runTagType, timeLabel } from '../display'
 
 const props = defineProps<{
   projectId: string
@@ -30,10 +30,6 @@ const kindLabels: Record<Run['kind'], string> = {
   terminate: '释放实例',
   resize: '更改实例规格',
 }
-const runLabels: Record<string, string> = {
-  queued: '已排队', waiting: '等待中', reconciling: '待核对', manual_review: '待人工核对',
-  succeeded: '已完成', reviewed: '已核对', failed: '失败', expired: '窗口已结束', canceled: '已取消', missed: '已错过',
-}
 const storageStates: Record<string, string> = {
   pending: '等待存储操作', reserved: '等待提交存储订单', accepted: '平台已受理存储操作',
   ready: '共享存储已就绪', attachment_pending: '正在核实挂载', attached: '共享存储已挂载',
@@ -45,31 +41,6 @@ function reviewPending(run: Run) {
 }
 function recheckLabel(run: Run) {
   return run.phase === 'verify_cfs' ? '重新核对共享存储' : '重新核对实例状态'
-}
-function reviewedRun(run: Run) {
-  return run.state === 'reviewed' || (run.result?.shutdown_review?.resolved === true && !run.shutdown_reviewable)
-    || run.result?.purchase_review?.outcome === 'not_purchased'
-}
-function waitingForCapacity(run: Run) {
-  return run.state === 'waiting' && !run.phase && Boolean(run.result?.capacity_wait_since)
-}
-function runStatus(run: Run) {
-  if (reviewPending(run)) return '正在核对'
-  if (run.result?.storage_state === 'attachment_unverified') return '实例已运行，挂载待核实'
-  if (run.business?.label) return run.business.label
-  if (run.result?.automation_reminded) return '仅提醒'
-  if (waitingForCapacity(run)) return '等待资源'
-  if (reviewedRun(run)) return '已核对'
-  if (run.result?.shutdown_outcome === 'missed') return '关机结果待处理'
-  return runLabels[run.state] ?? run.state
-}
-function runTagType(run: Run) {
-  if (reviewPending(run)) return 'info'
-  if (run.result?.storage_state === 'attachment_unverified') return 'warning'
-  if (reviewedRun(run)) return 'success'
-  if (run.result?.shutdown_outcome === 'missed' || ['reconciling', 'manual_review'].includes(run.state)) return 'warning'
-  if (run.state === 'succeeded') return 'success'
-  return run.state === 'failed' ? 'danger' : 'info'
 }
 const taskLabels: Record<Task['status'], string> = {
   active: '已启用', paused: '已暂停', canceled: '已取消', completed: '已完成',
@@ -184,7 +155,7 @@ async function loadRun() {
   runController = controller
   runLoading.value = !selected.value
   try {
-    const data = await request<RunDetail>('/runs/' + encodeURIComponent(id), { signal: controller.signal })
+    const data = await request<RunDetail>('/runs/' + encodeURIComponent(id) + query({ project_id: props.projectId }), { signal: controller.signal })
     if (!controller.signal.aborted) {
       if (data.project_id === props.projectId) {
         selected.value = data
@@ -328,7 +299,7 @@ watch([() => props.selectedTaskId, listsLoaded], ([id, loaded], [previous]) => {
 
 function taskSaved() {
   void closeEditor()
-  notice.value = '任务已保存。已排队的运行保留提交时的配置。'
+  notice.value = '任务已保存。'
   reload()
 }
 
@@ -426,12 +397,13 @@ async function cancelAction() {
   if (!selected.value || !canCancelAction.value || workAction.value) return
   const id = selected.value.id
   runController?.abort()
+  runController = undefined
   workAction.value = 'cancel-run'
   actionError.value = ''
   try {
     const run = await request<Run>('/runs/' + encodeURIComponent(id) + '/cancel', { method: 'POST' })
     if (disposed) return
-    if (props.selectedRunId === id) selected.value = { ...selected.value, ...run }
+    if (props.selectedRunId === id) selected.value = { ...selected.value, ...run, business: run.business }
     reload()
   } catch (error) {
     if (!disposed && props.selectedRunId === id) actionError.value = errorMessage(error)
@@ -458,6 +430,7 @@ async function resolveRun() {
   const id = resolutionTarget.value
   if (id !== props.selectedRunId || id !== selected.value.id) return
   runController?.abort()
+  runController = undefined
   workAction.value = resolution.value
   actionError.value = ''
   try {
@@ -468,7 +441,7 @@ async function resolveRun() {
       note: resolutionNote.value.trim(),
     }
     const result = await request<RunDetail>('/runs/' + encodeURIComponent(id) + '/reconcile', { method: 'POST', body })
-    if (props.selectedRunId === id) selected.value = { ...selected.value, ...result }
+    if (props.selectedRunId === id) selected.value = { ...selected.value, ...result, business: result.business }
     reconciliation.value = false
     reload()
   } catch (error) {
@@ -481,12 +454,11 @@ async function resolveRun() {
 function attentionTaskLink(run: Run) {
   const destination = run.business?.destination
   return destination?.page === 'tasks' && destination.task_id && destination.project_id === props.projectId
-    ? notificationHref(destination) : ''
+    ? notificationHref({ page: 'tasks', project_id: destination.project_id, task_id: destination.task_id }) : ''
 }
 
 function canReviewShutdown(run: Run) {
-  return !reviewPending(run) && (run.shutdown_reviewable === true
-    || (run.kind === 'cancel_shutdown' && run.state === 'manual_review'))
+  return !reviewPending(run) && run.shutdown_reviewable === true
 }
 
 const shutdownReview = computed(() => selected.value?.result?.shutdown_review)
@@ -534,11 +506,11 @@ async function submitReview(run: Run, action: 'review-shutdown' | 'recheck', eve
   reviewError.value = undefined
   if (!runDrawer.value) openRun(id, event)
   try {
-    const result = await request<Run>('/runs/' + encodeURIComponent(id) + '/' + action, {
+    const result = await request<Run>('/runs/' + encodeURIComponent(id) + '/' + action + query({ project_id: props.projectId }), {
       method: 'POST', body: keepAt === undefined ? undefined : { keep_stop_at: keepAt },
     })
     if (disposed) return
-    runs.value = runs.value.map(item => item.id === id ? { ...item, ...result } : item)
+    runs.value = runs.value.map(item => item.id === id ? { ...item, ...result, business: result.business } : item)
     if (props.selectedRunId === id) {
       runController?.abort()
       runController = undefined
@@ -584,8 +556,10 @@ function resultValue(run: Run, key: string) {
 <template>
   <header class="page-heading">
     <h1 ref="pageHeading" tabindex="-1">任务中心</h1>
-    <ElButton v-if="!editing && !selectedTaskId && activeTab !== 'automation'" ref="createButton" type="primary" :disabled="loading && !tasks.length"
-      @click="openEditor()">创建任务</ElButton>
+    <div class="page-actions">
+      <ElButton v-if="!editing && !selectedTaskId && activeTab !== 'automation'" ref="createButton" type="primary"
+        :disabled="loading && !tasks.length" @click="openEditor()">创建任务</ElButton>
+    </div>
   </header>
   <ElAlert v-if="listError" :title="listError" :closable="false" type="error" show-icon>
     <ElButton size="small" @click="reloadLists">重试</ElButton>
@@ -600,20 +574,22 @@ function resultValue(run: Run, key: string) {
     <ElButton size="small" @click="emit('selectTask', '')">返回任务列表</ElButton>
   </ElAlert>
   <div v-show="!editing" class="task-content">
-    <section class="panel" aria-labelledby="task-attention-heading">
+    <section v-if="!attention || attention.length || attentionError" class="panel task-attention" aria-labelledby="task-attention-heading">
       <h2 id="task-attention-heading">待处理事项</h2>
       <ElAlert v-if="attentionError" title="待处理事项读取失败" :description="attentionError"
         type="error" :closable="false" show-icon>
         <ElButton size="small" @click="loadAttention">重新读取</ElButton>
       </ElAlert>
       <ElSkeleton v-if="!attention && !attentionError" animated :rows="1" aria-label="正在读取待处理事项" />
-      <p v-else-if="attention?.length === 0 && !attentionError" class="muted">当前项目没有待处理事项。</p>
       <ul v-else-if="attention?.length" class="row-list">
         <li v-for="run in attention" :key="run.id" class="attention-item">
           <div class="attention-text">
-            <p><strong>{{ run.name }}</strong> · {{ runStatus(run) }}</p>
-            <p v-if="run.business?.detail ?? run.reason">{{ run.business?.detail ?? run.reason }}</p>
-            <p class="mono muted">更新于 {{ timeLabel(run.business?.observed_at ?? run.updated_at) }}</p>
+            <div class="attention-summary">
+              <strong>{{ run.name }}</strong>
+              <ElTag size="small" :type="runTagType(run)">{{ runStatus(run) }}</ElTag>
+              <small class="status-line">{{ timeLabel(run.business?.observed_at ?? run.updated_at) }}</small>
+            </div>
+            <p v-if="runDetail(run)" class="status-line">{{ runDetail(run) }}</p>
           </div>
           <div class="run-actions">
             <a v-if="attentionTaskLink(run)" :href="attentionTaskLink(run)">编辑任务</a>
@@ -662,7 +638,7 @@ function resultValue(run: Run, key: string) {
                 </template>
                 <ElButton v-else-if="group === 'history' && task.last_run" link type="primary"
                   @click="openRun(task.last_run.id, $event)">
-                  {{ runLabels[task.last_run.state] ?? task.last_run.state }}
+                  查看回执
                 </ElButton>
                 <ElTag v-else size="small" :type="task.status === 'active' ? 'success' : 'info'">
                   {{ task.status === 'completed' && task.pending_reason ? '正在收尾' : taskLabels[task.status] }}
@@ -704,8 +680,7 @@ function resultValue(run: Run, key: string) {
             :instances="instances" :channels="channels" @history="filterAutomation" />
         </ElTabPane>
         <ElTabPane name="runs" label="运行记录" lazy>
-          <div class="section-heading run-filters">
-            <h2 ref="runHeading" tabindex="-1">运行记录</h2>
+          <div class="data-toolbar run-filters" ref="runHeading" tabindex="-1" aria-label="运行筛选" role="group">
             <div v-if="automationFilter" class="run-actions">
               <span>规则 {{ automationFilter.name }}</span>
               <ElButton size="small" @click="automationFilter = undefined">清除筛选</ElButton>
@@ -725,7 +700,6 @@ function resultValue(run: Run, key: string) {
               <template #default="{ row: run }">
                 <ElButton link type="primary" class="run-name" @click="openRun(run.id, $event)">{{ run.name }}</ElButton>
                 <small class="mono muted">{{ timeLabel(run.scheduled_at) }}</small>
-                <small v-if="run.snapshot?.trigger" class="muted">{{ run.reason }}</small>
               </template>
             </ElTableColumn>
             <!-- @vue-generic {Run} -->
@@ -754,13 +728,14 @@ function resultValue(run: Run, key: string) {
         <ElButton size="small" @click="loadRun">重试</ElButton>
       </ElAlert>
       <template v-if="selected">
-        <div>
-          <h2>{{ selected.name }}</h2>
-          <p class="muted mono">{{ selected.id }}</p>
+        <div class="run-summary" aria-live="polite">
+          <div class="section-heading">
+            <h2>{{ selected.name }}</h2>
+            <ElTag :type="runTagType(selected)">{{ runStatus(selected) }}</ElTag>
+          </div>
+          <p v-if="runDetail(selected)" class="status-line">{{ runDetail(selected) }}</p>
+          <p v-if="selected.state === 'waiting' && selected.next_check" class="status-line">下次尝试 {{ timeLabel(selected.next_check) }}</p>
         </div>
-        <ElAlert v-if="selected.business?.detail ?? selected.reason" :title="selected.business?.detail ?? selected.reason ?? ''"
-          :closable="false" show-icon
-          :type="reviewedRun(selected) ? 'success' : ['manual_review', 'failed'].includes(selected.state) ? 'warning' : 'info'" />
         <ElAlert v-if="actionError" :title="actionError" :closable="false" type="error" show-icon />
         <div v-if="canReviewShutdown(selected) || awaitingInstanceReview(selected)
           || shutdownInstanceLink || attentionTaskLink(selected)" class="run-actions">
@@ -778,7 +753,6 @@ function resultValue(run: Run, key: string) {
         <p v-if="shutdownInstanceLink && canReviewShutdown(selected)" class="muted">
           处理实例后，返回此运行核对云端结果。
         </p>
-        <p v-if="reviewPending(selected)" class="muted" role="status">后台正在读取云端状态。</p>
         <ElAlert v-if="reviewError?.id === selected.id" :title="reviewError.message" :closable="false" type="error" show-icon />
         <div v-if="canCancelAction || canPausePurchase" class="run-actions">
           <ElButton :disabled="!!workAction"
@@ -799,8 +773,16 @@ function resultValue(run: Run, key: string) {
           <p v-else-if="selected.operations?.some(operation => operation.action === 'create' && operation.state === 'accepted')"
             class="muted">平台已确认成交，可绑定已核实实例。</p>
         </div>
-        <ElDescriptions border :column="1">
-          <ElDescriptionsItem label="当前状态">{{ runStatus(selected) }}</ElDescriptionsItem>
+        <div v-if="selected.shutdown_followup_id || (selectedSourceTaskId && taskFilter !== selectedSourceTaskId)" class="run-actions">
+          <ElButton v-if="selected.shutdown_followup_id" type="primary" link
+            @click="openRun(selected.shutdown_followup_id)">查看关联关机运行</ElButton>
+          <ElButton v-if="selectedSourceTaskId && taskFilter !== selectedSourceTaskId" type="primary" link
+            @click="showRelatedRuns">查看此任务的运行记录</ElButton>
+        </div>
+        <details class="disclosure" :open="selected.business?.attention || undefined">
+          <summary>执行与核对结果</summary>
+          <ElDescriptions border :column="1">
+          <ElDescriptionsItem label="运行 ID"><code>{{ selected.id }}</code></ElDescriptionsItem>
           <ElDescriptionsItem v-if="originalShutdownAt"
             :label="selected.kind === 'cancel_shutdown' ? '原关机预约（北京时间）' : '目标关机时间（北京时间）'">
             {{ timeLabel(originalShutdownAt) }}
@@ -852,9 +834,6 @@ function resultValue(run: Run, key: string) {
             <ElDescriptionsItem label="首次资源不足">{{ timeLabel(selected.result.capacity_wait_since) }}</ElDescriptionsItem>
             <ElDescriptionsItem label="资源不足次数">{{ selected.result.capacity_attempts }}</ElDescriptionsItem>
           </template>
-          <ElDescriptionsItem v-if="selected.state === 'waiting' && selected.next_check" label="下次尝试">
-            {{ timeLabel(selected.next_check) }}
-          </ElDescriptionsItem>
           <template v-if="selected.snapshot?.trigger">
             <ElDescriptionsItem label="触发条件">
               {{ selected.snapshot.trigger.kind === 'runtime_stop' ? '最长运行时间' :
@@ -905,12 +884,9 @@ function resultValue(run: Run, key: string) {
               · {{ instanceLabels[shutdownObservation.instance_state] ?? shutdownObservation.instance_state }}
             </template>
           </ElDescriptionsItem>
-        </ElDescriptions>
-        <ElButton v-if="selected.shutdown_followup_id" type="primary" link
-          @click="openRun(selected.shutdown_followup_id)">查看关联关机运行</ElButton>
-        <ElButton v-if="selectedSourceTaskId && taskFilter !== selectedSourceTaskId" type="primary" link
-          @click="showRelatedRuns">查看此任务的运行记录</ElButton>
-        <details v-if="selected.result || selected.operations?.length || selected.audit?.length">
+          </ElDescriptions>
+        </details>
+        <details v-if="selected.result || selected.operations?.length || selected.audit?.length" class="disclosure">
           <summary>{{ selected.start_attempts && selected.start_attempts > (selected.operations?.length ?? 0)
             ? '运行回执（含最近 100 条操作）' : '完整运行回执' }}</summary>
           <pre class="record">{{ JSON.stringify({ state: selected.state, reason: selected.reason, result: selected.result, operations: selected.operations, audit: selected.audit }, null, 2) }}</pre>
@@ -968,7 +944,8 @@ function resultValue(run: Run, key: string) {
 .task-content { display: grid; gap: 16px; min-width: 0; }
 .attention-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
 .attention-text { flex: 1 1 260px; min-width: 0; }
-.attention-text p + p { margin-top: 2px; }
+.attention-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.attention-text p { margin-top: 4px; }
 .attention-item .review-error { flex-basis: 100%; }
 .task-lists .el-table { width: 100%; }
 .task-lists :deep(.el-table .cell) { overflow-wrap: anywhere; }
@@ -977,6 +954,8 @@ function resultValue(run: Run, key: string) {
 .run-filters { margin-bottom: 12px; }
 .run-filters .el-select { width: min(220px, 100%); }
 .run-drawer, .task-dialog { display: grid; gap: 16px; min-width: 0; }
+.run-summary { display: grid; gap: 4px; }
+.run-summary :deep(.el-tag) { height: auto; min-height: 24px; white-space: normal; text-align: center; }
 .run-drawer :deep(.el-descriptions__content) { overflow-wrap: anywhere; }
 .run-actions, .task-dialog-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .run-actions :deep(.el-button + .el-button), .task-dialog-actions :deep(.el-button + .el-button) { margin: 0; }

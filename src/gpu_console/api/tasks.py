@@ -17,7 +17,7 @@ router = APIRouter(prefix="/api", dependencies=[Depends(require_session)])
 
 def task_store(request: Request) -> TaskStore:
     config = request.app.state.config
-    return TaskStore(config.db, feishu_configured=lambda conn: configured_feishu(config, conn)[1])
+    return TaskStore(config.db, feishu_configured=lambda _conn: configured_feishu(config)[1])
 
 
 Store = Annotated[TaskStore, Depends(task_store)]
@@ -195,8 +195,8 @@ def list_runs(
 
 
 @router.get("/runs/{run_id}")
-def get_run(run_id: Id, store: Store) -> dict:
-    return store.get_run(run_id)
+def get_run(run_id: Id, store: Store, project_id: Id | None = None) -> dict:
+    return store.get_run(run_id, project_id=project_id)
 
 
 @router.patch("/runs/{run_id}/warning")
@@ -206,8 +206,11 @@ def update_run_warning(run_id: Id, body: RunWarning, store: Store) -> dict[str, 
 
 
 @router.post("/runs/{run_id}/review-shutdown", status_code=202)
-def review_shutdown(run_id: Id, store: Store, body: ShutdownReviewRequest | None = None) -> dict:
-    return store.queue_shutdown_review(run_id, body.keep_stop_at if body else None)
+def review_shutdown(
+    run_id: Id, store: Store, body: ShutdownReviewRequest | None = None, project_id: Id | None = None,
+) -> dict:
+    store.queue_shutdown_review(run_id, body.keep_stop_at if body else None, project_id=project_id)
+    return store.get_run(run_id, project_id=project_id, include_details=False)
 
 
 @router.post("/runs/{run_id}/cancel")
@@ -216,8 +219,9 @@ def cancel_action(run_id: Id, store: Store) -> dict:
 
 
 @router.post("/runs/{run_id}/recheck", status_code=202)
-def recheck_instance_operation(run_id: Id, store: Store) -> dict:
-    return store.queue_instance_recheck(run_id)
+def recheck_instance_operation(run_id: Id, store: Store, project_id: Id | None = None) -> dict:
+    store.queue_instance_recheck(run_id, project_id=project_id)
+    return store.get_run(run_id, project_id=project_id, include_details=False)
 
 
 @router.post("/runs/{run_id}/reconcile")

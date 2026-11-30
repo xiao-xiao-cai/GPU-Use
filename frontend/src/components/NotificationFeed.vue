@@ -10,7 +10,6 @@ import { errorMessage, timeLabel } from '../display'
 const props = defineProps<{ active: boolean; mode: 'site' | 'deliveries'; projects: Project[] }>()
 const testEventId = defineModel<string>('eventId', { required: true })
 const site = computed(() => props.mode === 'site')
-const titleId = computed(() => site.value ? 'site-notifications' : 'delivery-records')
 const title = computed(() => site.value ? '站内通知' : '外部投递记录')
 const titleElement = ref<HTMLElement>()
 const channel = ref<Exclude<Channel, 'site'> | 'external'>('external')
@@ -18,7 +17,7 @@ const project = ref('')
 const eventType = ref('')
 const eventLabels: Record<string, string> = {
   result: '任务结果', review: '人工核对', 'shutdown-pending': '关机预约待核对',
-  'shutdown-outcome': '关机执行结果', idle: '持续空闲', stock: '有货通知', test: '测试消息', legacy: '历史通知',
+  'shutdown-outcome': '关机执行结果', idle: '持续空闲', stock: '有货通知', test: '测试消息', other: '其他通知',
   'idle-recovery': 'GPU 空闲恢复', 'gpu-memory-high': '显存持续高占用',
   'monitoring-interrupted': '监控采样中断', 'monitoring-restored': '监控采样恢复', 'watch-stock': '关注规格当前可租',
   'rental-window': '租卡时段提醒', 'capacity-wait': '开机等卡过久',
@@ -164,16 +163,13 @@ onScopeDispose(() => {
 </script>
 
 <template>
-  <section class="notification-feed" :aria-labelledby="titleId">
-    <div class="feed-heading">
-      <h2 :id="titleId" ref="titleElement" tabindex="-1">{{ title }}</h2>
-      <ElButton :icon="Refresh" :loading="loading" @click="readNotifications()">刷新</ElButton>
-    </div>
-    <div v-if="testEventId" class="test-event">
-      <span>{{ site ? '站内测试消息已生成' : '测试消息已提交' }} <span class="mono">{{ testEventId }}</span></span>
-      <ElButton link type="primary" @click="testEventId = ''">返回{{ site ? '通知列表' : '投递列表' }}</ElButton>
-    </div>
-    <div v-else class="feed-filters" role="group" aria-label="通知筛选">
+  <section class="notification-feed" :aria-label="title">
+    <div ref="titleElement" class="data-toolbar" role="group" :aria-label="title + '操作'" tabindex="-1">
+      <div v-if="testEventId" class="test-event">
+        <span>{{ site ? '站内测试消息已生成' : '测试消息已提交' }} <span class="mono">{{ testEventId }}</span></span>
+        <ElButton link type="primary" @click="testEventId = ''">返回{{ site ? '通知列表' : '投递列表' }}</ElButton>
+      </div>
+      <div v-else class="feed-filters" role="group" aria-label="通知筛选">
       <ElSelect v-if="!site" v-model="channel" aria-label="按投递渠道筛选">
         <ElOption label="全部外部渠道" value="external" />
         <ElOption label="飞书" value="feishu" />
@@ -187,6 +183,8 @@ onScopeDispose(() => {
         <ElOption label="全部事件类型" value="" />
         <ElOption v-for="(label, value) in eventLabels" :key="value" :label="label" :value="value" />
       </ElSelect>
+      </div>
+      <div class="data-toolbar-actions"><ElButton :icon="Refresh" :loading="loading" @click="readNotifications()">刷新</ElButton></div>
     </div>
     <ElAlert v-if="operationError" title="通知操作失败" :description="operationError" type="error" show-icon :closable="false" />
     <p v-if="operationMessage" class="operation-message" role="status">{{ operationMessage }}</p>
@@ -196,29 +194,31 @@ onScopeDispose(() => {
     <ul v-else-if="site && linkedRecords.length" class="site-notices">
       <li v-for="item in linkedRecords" :key="item.id" class="site-notice">
         <header class="notice-heading">
-          <h3>{{ item.payload.title || '通知' }}</h3>
+          <h2>{{ item.payload.title || '通知' }}</h2>
           <ElTag :type="item.read_at ? 'info' : 'primary'" size="small">{{ item.read_at ? '已读' : '未读' }}</ElTag>
         </header>
         <p class="notice-meta muted">
           <span v-if="item.project_id">{{ projectNames.get(item.project_id) || item.project_id }}</span>
-          <span v-if="item.event_type">{{ eventLabels[item.event_type] || item.event_type }}</span>
-          <span>通知时间 {{ timeLabel(item.created_at) }}</span>
-          <span v-if="item.read_at">已读时间 {{ timeLabel(item.read_at) }}</span>
+          <span>{{ timeLabel(item.created_at) }}</span>
         </p>
-        <div class="business-state">
+        <div v-if="item.business" class="business-state">
           <div class="notice-meta">
-            <span>当前状态</span>
-            <ElTag :type="businessTone(item.business)" size="small">{{ item.business?.label || '历史通知' }}</ElTag>
-            <span v-if="item.business?.observed_at" class="muted">状态时间 {{ timeLabel(item.business.observed_at) }}</span>
+            <ElTag :type="businessTone(item.business)" size="small">{{ item.business.label }}</ElTag>
+            <span v-if="item.business.observed_at" class="muted">更新于 {{ timeLabel(item.business.observed_at) }}</span>
           </div>
-          <p v-if="item.business?.detail">{{ item.business.detail }}</p>
+          <p v-if="item.business.detail && item.business.detail !== item.business.label">{{ item.business.detail }}</p>
         </div>
-        <p v-if="item.payload.message" class="original-message"><span class="muted">原始消息</span> {{ item.payload.message }}</p>
+        <p v-if="item.payload.message && !item.business?.detail" class="original-message">{{ item.payload.message }}</p>
         <div v-if="item.href || !item.read_at" class="notice-actions">
           <a v-if="item.href" :href="item.href">{{ item.linkLabel }}</a>
           <ElButton v-if="!item.read_at" :loading="operation === item.id" :disabled="operation !== null" size="small"
             @click="changeNotification(item.id)">标为已读</ElButton>
         </div>
+        <details v-if="item.read_at || (item.payload.message && item.business?.detail)" class="disclosure">
+          <summary>消息详情</summary>
+          <p v-if="item.read_at" class="status-line">已读于 {{ timeLabel(item.read_at) }}</p>
+          <p v-if="item.payload.message && item.business?.detail" class="original-message">{{ item.payload.message }}</p>
+        </details>
       </li>
     </ul>
     <ElTable v-else-if="linkedRecords.length" :data="linkedRecords" row-key="id" aria-label="外部投递记录" table-layout="fixed">
@@ -273,25 +273,24 @@ onScopeDispose(() => {
   border-radius: 8px;
   background: var(--panel);
 }
-.feed-heading, .feed-filters, .feed-pages, .test-event, .notice-heading, .notice-meta, .notice-actions {
+.feed-filters, .feed-pages, .test-event, .notice-heading, .notice-meta, .notice-actions {
   display: flex;
   align-items: center;
   gap: 8px 12px;
   flex-wrap: wrap;
 }
-.feed-heading, .test-event, .notice-heading { justify-content: space-between; }
+.test-event, .notice-heading { justify-content: space-between; }
 .feed-filters :deep(.el-select) { width: min(100%, 164px); }
 .feed-pages { justify-content: end; }
 .feed-pages :deep(.el-button + .el-button) { margin-left: 0; }
 .test-event { padding: 8px 12px; border-radius: 6px; background: var(--accent-bg); overflow-wrap: anywhere; }
-.test-event > span, .notice-heading > h3 { min-width: 0; overflow-wrap: anywhere; }
+.test-event > span, .notice-heading > h2 { min-width: 0; overflow-wrap: anywhere; }
 .operation-message { color: var(--accent); }
 .site-notices { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
 .site-notice { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 6px; overflow-wrap: anywhere; }
 .notice-meta { gap: 4px 12px; font-size: .875rem; }
 .business-state { display: grid; gap: 4px; padding: 8px 12px; border-inline-start: 2px solid var(--line); }
 .original-message { white-space: pre-wrap; }
-.original-message > span { margin-inline-end: 4px; }
 .record-name, .record-details dd { overflow-wrap: anywhere; }
 .record-channel { display: block; }
 .record-state { display: grid; justify-items: start; gap: 4px; }

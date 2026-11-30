@@ -27,12 +27,14 @@ const keys = ref<McpKey[]>([])
 const loading = ref(true)
 const loadError = ref('')
 const endpoint = ref<'url' | 'local_url'>('url')
+const client = ref<'codex' | 'http'>('codex')
 const url = computed(() => info.value?.[endpoint.value] ?? '')
 const codexConfig = computed(() => '[mcp_servers.gpu-console]\nurl = ' + JSON.stringify(url.value)
   + '\nbearer_token_env_var = "GPU_CONSOLE_MCP_TOKEN"')
 const httpConfig = computed(() => JSON.stringify({
   type: 'streamable-http', url: url.value, headers: { Authorization: 'Bearer <MCP_KEY>' },
 }, null, 2))
+const selectedConfig = computed(() => client.value === 'codex' ? codexConfig.value : httpConfig.value)
 
 const dialog = ref(false)
 const operation = ref<'create' | 'rotate' | 'revoke'>('create')
@@ -137,55 +139,28 @@ onScopeDispose(() => {
 
 <template>
   <div class="mcp-settings">
-    <div class="mcp-toolbar">
+    <div class="data-toolbar">
       <ElTag v-if="info" :type="info.healthy ? 'success' : 'warning'">
         {{ info.healthy ? 'MCP 服务可用' : 'MCP 服务不可达' }}
       </ElTag>
-      <div class="mcp-actions">
-        <ElButton :loading="loading" :disabled="dialog" @click="load">刷新</ElButton>
+      <div class="data-toolbar-actions">
         <ElButton type="primary" :disabled="loading || !!loadError" @click="open('create')">签发 Key</ElButton>
+        <ElButton :loading="loading" :disabled="dialog" @click="load">刷新</ElButton>
       </div>
     </div>
 
     <ElAlert v-if="loadError" :title="loadError" type="error" :closable="false" />
     <ElSkeleton v-if="loading && !info" animated :rows="4" aria-label="正在读取 MCP 配置" />
-    <section v-if="info" class="mcp-section" aria-labelledby="mcp-connection-heading">
-      <h3 id="mcp-connection-heading">连接配置</h3>
-      <ElRadioGroup v-model="endpoint" aria-label="客户端所在位置">
-        <ElRadioButton value="url">远程</ElRadioButton>
-        <ElRadioButton value="local_url">部署主机</ElRadioButton>
-      </ElRadioGroup>
-      <div class="mcp-address">
-        <code>{{ url }}</code>
-        <ElButton @click="copy(url)">复制地址</ElButton>
-      </div>
-      <div class="mcp-configs">
-        <div>
-          <h4>Codex</h4>
-          <p class="muted">启动客户端前，在其环境中设置 GPU_CONSOLE_MCP_TOKEN。</p>
-          <pre>{{ codexConfig }}</pre>
-          <ElButton @click="copy(codexConfig)">复制 Codex 配置</ElButton>
-        </div>
-        <div>
-          <h4>Streamable HTTP</h4>
-          <p class="muted">在客户端的凭据设置中填写签发的 Key。</p>
-          <pre>{{ httpConfig }}</pre>
-          <ElButton @click="copy(httpConfig)">复制 HTTP 配置</ElButton>
-        </div>
-      </div>
-    </section>
-
-    <section v-if="info" class="mcp-section" aria-labelledby="mcp-keys-heading">
-      <h3 id="mcp-keys-heading">客户端 Key</h3>
+    <div v-if="info" class="mcp-layout">
+    <section class="mcp-section" aria-labelledby="mcp-keys-heading">
+      <h2 id="mcp-keys-heading">客户端 Key</h2>
       <ElEmpty v-if="!keys.length" description="还没有签发 MCP Key" />
       <div v-for="key in keys" :key="key.id" class="mcp-key">
         <div>
           <strong>{{ key.name }}</strong>
-          <div class="mcp-key-tags">
+          <div class="section-actions">
             <ElTag size="small" :type="tags[key.status]">{{ labels[key.status] }}</ElTag>
-            <ElTag size="small" type="info">只读</ElTag>
-            <ElTag v-if="key.manage" size="small">管理</ElTag>
-            <ElTag v-if="key.ssh" size="small" type="warning">SSH</ElTag>
+            <span class="status-line">读取<template v-if="key.manage"> · 管理</template><template v-if="key.ssh"> · SSH</template></span>
           </div>
         </div>
         <dl>
@@ -199,6 +174,27 @@ onScopeDispose(() => {
         </div>
       </div>
     </section>
+    <section class="mcp-section" aria-labelledby="mcp-connection-heading">
+      <h2 id="mcp-connection-heading">连接配置</h2>
+      <ElRadioGroup v-model="endpoint" aria-label="客户端所在位置">
+        <ElRadioButton value="url">远程</ElRadioButton>
+        <ElRadioButton value="local_url">部署主机</ElRadioButton>
+      </ElRadioGroup>
+      <div class="mcp-address">
+        <code>{{ url }}</code>
+        <ElButton @click="copy(url)">复制地址</ElButton>
+      </div>
+      <ElRadioGroup v-model="client" aria-label="客户端配置格式">
+        <ElRadioButton value="codex">Codex</ElRadioButton>
+        <ElRadioButton value="http">Streamable HTTP</ElRadioButton>
+      </ElRadioGroup>
+      <pre>{{ selectedConfig }}</pre>
+      <p class="status-line">{{ client === 'codex' ? '启动前设置环境变量 GPU_CONSOLE_MCP_TOKEN。' : '在客户端的凭据设置中填写 Key。' }}</p>
+      <div class="section-actions">
+        <ElButton @click="copy(selectedConfig)">{{ client === 'codex' ? '复制 Codex 配置' : '复制 HTTP 配置' }}</ElButton>
+      </div>
+    </section>
+    </div>
 
     <ElDialog v-model="dialog" :title="title" width="min(500px, 92vw)" destroy-on-close
       :show-close="!saving" :close-on-click-modal="false" :close-on-press-escape="!saving">
@@ -214,11 +210,11 @@ onScopeDispose(() => {
         <ElFormItem label="名称" required>
           <ElInput v-model="draft.name" maxlength="64" placeholder="例如 Codex 工作站" />
         </ElFormItem>
-        <ElFormItem label="权限（覆盖所有项目）">
+        <ElFormItem label="附加权限（所有项目）">
           <div class="mcp-permissions">
-            <ElCheckbox :model-value="true" disabled>只读</ElCheckbox>
             <ElCheckbox v-model="draft.manage">管理实例、任务和通知</ElCheckbox>
             <ElCheckbox v-model="draft.ssh">使用 SSH 访问已登记实例</ElCheckbox>
+            <span class="status-line">每个 Key 都可读取所有项目。</span>
           </div>
         </ElFormItem>
         <ElFormItem label="有效期">
@@ -241,7 +237,7 @@ onScopeDispose(() => {
           <ElButton :disabled="saving" @click="dialog = false">取消</ElButton>
           <ElButton :type="operation === 'revoke' ? 'danger' : 'primary'" :loading="saving"
             :disabled="operation !== 'revoke' && !draft.name.trim()" @click="submit">
-            {{ operation === 'revoke' ? '撤销 Key' : '签发 Key' }}
+            {{ { create: '签发 Key', rotate: '轮换 Key', revoke: '撤销 Key' }[operation] }}
           </ElButton>
         </template>
       </template>
@@ -257,25 +253,18 @@ onScopeDispose(() => {
   min-width: 0;
 }
 
-.mcp-toolbar,
 .mcp-address,
 .mcp-key,
-.mcp-actions,
-.mcp-key-tags {
+.mcp-actions {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
 
-.mcp-toolbar,
 .mcp-address,
 .mcp-key {
   justify-content: space-between;
-}
-
-.mcp-toolbar .mcp-actions {
-  margin-inline-start: auto;
 }
 
 .mcp-actions :deep(.el-button + .el-button) {
@@ -283,24 +272,21 @@ onScopeDispose(() => {
 }
 
 .mcp-section {
+  align-content: start;
   border: 1px solid var(--el-border-color-light);
   border-radius: 8px;
   padding: 16px;
 }
 
-h3,
-h4 {
+h2 {
   margin: 0;
 }
 
-.mcp-configs {
+.mcp-layout {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 25rem), 1fr));
+  align-items: start;
   gap: 16px;
-}
-
-.mcp-configs > div {
-  min-width: 0;
 }
 
 .mcp-address code,
@@ -309,6 +295,8 @@ h4 {
 }
 
 pre {
+  min-width: 0;
+  margin: 0;
   overflow: auto;
   padding: 10px;
   background: var(--el-fill-color-light);
@@ -321,9 +309,6 @@ pre {
   border-top: 1px solid var(--el-border-color-light);
 }
 
-.mcp-key-tags {
-  margin-top: 6px;
-}
 
 dl {
   display: flex;

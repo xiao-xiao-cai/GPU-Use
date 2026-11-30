@@ -60,7 +60,7 @@ class Estimate:
         compute_missing = bool(compute.unpriced_seconds or compute_review or cardless_missing)
         storage_missing = bool(disks.missing_seconds or any(kind == "storage" for kind, _ in self.review))
         cardless_known = self.cardless.priced_seconds or (self.cardless_seen and not cardless_missing)
-        compute_known = (compute.platform_seconds or compute.manual_seconds or cardless_known
+        compute_known = (compute.platform_seconds or cardless_known
                          or ((compute_complete or self.compute_seen) and not compute_missing))
         storage_known = disks.priced_seconds or ((storage_complete or self.storage_seen) and not storage_missing)
         metrics = compute.view()
@@ -89,12 +89,9 @@ def read(conn: Connection, project_id: str, now: int, instance_id: str | None) -
     since = _midnight(date)
     windows = billing.estimate_coverage(conn, project_id, since, now)
     estimates: dict[str, Estimate] = defaultdict(Estimate)
-    rates = cost._rates(conn, project_id, instance_id)
     compute_through = None
     for key, intervals in cost._interval_groups(conn, project_id, since, now, instance_id):
         low_counts, idle_flags = cost._load_counts(intervals)
-        applicable_rates = rates.get(key, [])
-        rate_times = [at for at, _ in applicable_rates]
         coverage_key = ("compute", key)
         paid = windows.get(coverage_key, [])
         previous_end = since
@@ -110,8 +107,7 @@ def read(conn: Connection, project_id: str, now: int, instance_id: str | None) -
                 estimate.review.add(coverage_key)
                 continue
             for left, right in _uncovered(start, end, paid):
-                for seconds, rate, source in cost._price_segments(row, left, right, applicable_rates, rate_times):
-                    estimate.compute.add(row, seconds, low, idle, rate, source, False)
+                estimate.compute.add(row, right - left, low, idle, cost._interval_rate(row), False)
 
     for row in conn.execute("""SELECT * FROM dashboard_cardless_intervals
         WHERE project_id=? AND end>? AND start<? AND (? IS NULL OR instance_id=?)

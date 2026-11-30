@@ -11,16 +11,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from gpu_console import storage
 from gpu_console.api.auth import require_session
-from gpu_console.application import inventory_overview, inventory_prices, notice_policies, watches as watch_service
+from gpu_console.application import instance_reads, inventory_overview, inventory_prices, notice_policies, watches as watch_service
 from gpu_console.application.tasks import shutdown_cleanup_pending
 from gpu_console.application.availability import pool_snapshot
 from gpu_console.application.feishu_notices import FeishuEventPolicy
 from gpu_console.application.notifications import list_notifications
 from gpu_console.application.ssh_password import PasswordServiceBusy, PasswordServiceUnavailable, fetch_ssh_password
-from gpu_console.application.task_config import optional_bool, validate_spec
+from gpu_console.application.task_config import PURCHASE_FIELDS, optional_bool, reject_extra_fields, validate_spec
 from gpu_console.config import Config
 from gpu_console.domain.instance_access import safe_instance_url
-from gpu_console.storage import availability, cardless, instance_assets, instance_history
+from gpu_console.storage import availability, cardless, instance_assets
 from gpu_console.storage import refresh as refresh_store
 from gpu_console.storage.feishu import (
     FeishuAppSettings,
@@ -36,7 +36,7 @@ Id = Annotated[str, Field(min_length=1, max_length=100)]
 CatalogSpecId = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Channel = Literal["site", "feishu", "email"]
 NoticeEvent = Literal[
-    "result", "review", "shutdown-pending", "shutdown-outcome", "idle", "stock", "test", "legacy",
+    "result", "review", "shutdown-pending", "shutdown-outcome", "idle", "stock", "test", "other",
     "idle-recovery", "gpu-memory-high", "monitoring-interrupted", "monitoring-restored", "watch-stock", "rental-window",
     "capacity-wait",
 ]
@@ -70,10 +70,11 @@ class JupyterOverride(BaseModel):
 
 
 class Watch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: Name
     project_id: Id
-    catalog_spec_id: Id | None = None
-    spec: dict | None = None
+    catalog_spec_id: CatalogSpecId
     expected_version: Id | None = None
 
 
@@ -194,16 +195,16 @@ class TestNotification(BaseModel):
 
 
 class FeishuWebhookDraft(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    mode: Literal["webhook"] = "webhook"
+    mode: Literal["webhook"]
     webhook_url: str | None = Field(default=None, max_length=2048, repr=False)
     signing_secret: str | None = Field(default=None, min_length=1, max_length=256, repr=False)
     keyword: str = Field(max_length=100)
 
 
 class FeishuAppDraft(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     mode: Literal["app"]
     app_id: str = Field(min_length=1, max_length=128)
@@ -212,19 +213,8 @@ class FeishuAppDraft(BaseModel):
     receive_id: str = Field(min_length=1, max_length=254)
 
 
-def request_refresh(conn: Connection, kind: str, scope: str) -> None:
-    conn.execute(
-        "INSERT OR IGNORE INTO refresh_requests(kind,scope,requested_at) VALUES (?,?,?)",
-        (kind, scope, storage.now()),
-    )
-
-
 def clear_watch_stock(conn: Connection, watch_id: str) -> None:
-    conn.execute("DELETE FROM snapshots WHERE kind='stock' AND scope=?", (watch_id,))
-    conn.execute("DELETE FROM refresh_requests WHERE kind='stock' AND scope=?", (watch_id,))
     refresh_store.abandon_watch(conn, watch_id)
-    conn.execute("DELETE FROM stock_history WHERE watch_id=?", (watch_id,))
-    conn.execute("DELETE FROM stock_notice_baselines WHERE watch_id=?", (watch_id,))
     availability.remove_watch(conn, watch_id)
 
 
@@ -263,40 +253,21 @@ def read_inventory_price(spec_id: CatalogSpecId, project_id: Id, charge_type: in
 
 @router.get("/instances")
 def instances(project_id: Id, conn: Db) -> dict:
-    snapshot = storage.snapshot(conn, "instances", project_id)
-    overrides = dict(conn.execute(
-        "SELECT instance_id,url FROM instance_jupyter_overrides WHERE project_id=?",
-        (project_id,),
-    ))
-    archived = {row[0] for row in conn.execute(
-        "SELECT instance_id FROM instance_history WHERE project_id=? AND state='released'", (project_id,),
-    )}
-    rows = [row | {"project_id": project_id} for row in snapshot["data"]
-            if row.get("project_id", project_id) == project_id and row["id"] not in archived
-            and row.get("state") not in instance_history.TERMINAL]
-    now = storage.now()
-    stock = instance_assets.project_stock(conn, rows, now)
-    active = instance_assets.active_operations(conn, project_id, now)
-    registered = cardless.profiles(conn)
-    snapshot["data"] = [
-        row | {"jupyter": jupyter_link(row, overrides.get(row["id"])),
-               "stock": stock.get(row["id"]), "active_operation": active.get(row["id"]),
-               "cardless_profiles": cardless.options_for(row, registered)}
-        for row in rows
-    ]
-    return snapshot
+    with storage.transaction(conn, immediate=False):
+        snapshot = instance_reads.active_snapshot(conn, project_id)
+        overrides = dict(conn.execute(
+            "SELECT instance_id,url FROM instance_jupyter_overrides WHERE project_id=?", (project_id,),
+        ))
+    return snapshot | {"data": [
+        row | {"jupyter": jupyter_link(row, overrides.get(row["id"]))} for row in snapshot["data"]
+    ]}
 
 
 def instance_from_snapshot(conn: Connection, project_id: str, instance_id: str) -> tuple[dict, dict]:
-    if instance_history.released(conn, project_id, instance_id):
-        raise HTTPException(404, "该实例已释放")
-    snapshot = storage.snapshot(conn, "instances", project_id)
-    for item in snapshot["data"]:
-        if item.get("id") == instance_id and item.get("project_id", project_id) == project_id:
-            return item, snapshot
-    if snapshot["success_at"] is None or snapshot["error"]:
-        raise HTTPException(503, "实例清单待同步，请刷新实例")
-    raise HTTPException(404, "项目快照中找不到该实例")
+    try:
+        return instance_reads.active_instance(conn, project_id, instance_id)
+    except instance_reads.InstanceSyncRequired as error:
+        raise HTTPException(503, str(error)) from error
 
 
 def jupyter_link(instance: dict, override: str | None = None) -> dict:
@@ -310,28 +281,29 @@ def jupyter_link(instance: dict, override: str | None = None) -> dict:
 
 @router.get("/instances/{instance_id}")
 def instance_detail(instance_id: Id, project_id: Id, conn: Db) -> dict:
-    archived = instance_history.get(conn, project_id, instance_id)
-    if archived:
-        instance, snapshot = archived, {"success_at": archived["archived_at"], "error": None}
-    else:
-        instance, snapshot = instance_from_snapshot(conn, project_id, instance_id)
-    last_sample = conn.execute(
-        "SELECT MAX(sampled_at) FROM metrics WHERE project_id=? AND instance_id=?",
-        (project_id, instance_id),
-    ).fetchone()
-    override = conn.execute(
-        "SELECT url FROM instance_jupyter_overrides WHERE project_id=? AND instance_id=?",
-        (project_id, instance_id),
-    ).fetchone()
-    return {
-        "data": instance if archived else instance | {"cardless_profiles": cardless.options_for(instance, cardless.profiles(conn))},
-        "success_at": snapshot["success_at"],
-        "error": snapshot["error"],
-        "last_sample_at": last_sample[0],
-        **({"shutdown_cleanup_pending": True} if shutdown_cleanup_pending(conn, project_id, instance_id) else {}),
-        "jupyter": {"url": None, "source": None} if archived else jupyter_link(instance, override["url"] if override else None),
-        "idle_snooze": None if archived else notice_policies.snooze(conn, project_id, instance_id, storage.now()),
-    }
+    try:
+        with storage.transaction(conn, immediate=False):
+            instance, snapshot = instance_reads.detail(conn, project_id, instance_id)
+            archived = "archive_status" in instance
+            last_sample = conn.execute(
+                "SELECT MAX(sampled_at) FROM metrics WHERE project_id=? AND instance_id=?", (project_id, instance_id),
+            ).fetchone()[0]
+            override = conn.execute(
+                "SELECT url FROM instance_jupyter_overrides WHERE project_id=? AND instance_id=?", (project_id, instance_id),
+            ).fetchone()
+            return {
+                "data": instance if archived else instance | {
+                    "cardless_profiles": cardless.options_for(instance, cardless.profiles(conn)),
+                },
+                "success_at": snapshot["success_at"],
+                "error": snapshot["error"],
+                "last_sample_at": last_sample,
+                **({"shutdown_cleanup_pending": True} if shutdown_cleanup_pending(conn, project_id, instance_id) else {}),
+                "jupyter": {"url": None, "source": None} if archived else jupyter_link(instance, override["url"] if override else None),
+                "idle_snooze": None if archived else notice_policies.snooze(conn, project_id, instance_id, storage.now()),
+            }
+    except instance_reads.InstanceSyncRequired as error:
+        raise HTTPException(503, str(error)) from error
 
 
 @router.put("/instances/{instance_id}/idle-snooze")
@@ -449,8 +421,6 @@ def refresh(body: Refresh, conn: Db) -> dict:
             scopes = [body.project_id]
         else:
             scopes = [""]
-        for scope in scopes:
-            request_refresh(conn, body.kind, scope)
         batch_id = refresh_store.submit(conn, body.kind, body.project_id, scopes)
     return {"queued": True, "id": batch_id}
 
@@ -472,7 +442,7 @@ def watches(project_id: Id, conn: Db) -> list:
 @router.post("/watches", status_code=201)
 def create_watch(body: Watch, conn: Db, response: Response) -> dict:
     with storage.transaction(conn):
-        item, created = watch_service.save(conn, body.project_id, body.name, body.catalog_spec_id, body.spec)
+        item, created = watch_service.save(conn, body.project_id, body.name, body.catalog_spec_id)
         if not created:
             response.status_code = 200
         return item | {"created": created}
@@ -481,7 +451,7 @@ def create_watch(body: Watch, conn: Db, response: Response) -> dict:
 @router.put("/watches/{watch_id}")
 def rebind_watch(watch_id: Id, body: Watch, conn: Db) -> dict:
     with storage.transaction(conn):
-        item, _ = watch_service.save(conn, body.project_id, body.name, body.catalog_spec_id, body.spec,
+        item, _ = watch_service.save(conn, body.project_id, body.name, body.catalog_spec_id,
                                      watch_id=watch_id, expected_version=body.expected_version)
         return item
 
@@ -506,9 +476,10 @@ def templates(project_id: Id, conn: Db) -> list:
 def template_definition(conn: Connection, project_id: str, config: dict) -> dict:
     from gpu_console.application.purchase_options import normalize_purchase_config
 
-    validated = validate_spec(config, purchasing=False) | {
+    reject_extra_fields(config, (*PURCHASE_FIELDS, "skip_if_match"))
+    validated = validate_spec(config) | {
         "skip_if_match": optional_bool(config, "skip_if_match", True),
-        **{key: config[key] for key in ("zone_storage", "shared_storage") if key in config},
+        "zone_storage": config.get("zone_storage"),
     }
     return normalize_purchase_config(conn, project_id, validated)
 
@@ -541,7 +512,7 @@ def update_template(template_id: Id, body: Template, conn: Db) -> dict:
 def settings(request: Request, conn: Db) -> dict:
     status = {row["component"]: dict(row) for row in conn.execute("SELECT * FROM system_status")}
     config = request.app.state.config
-    feishu, feishu_configured = feishu_status(request, conn)
+    feishu, feishu_configured = configured_feishu(config)
     values = storage.get_settings(conn)
     values.pop("feishu_policy_since", None)
     return values | {
@@ -559,11 +530,7 @@ def settings(request: Request, conn: Db) -> dict:
     }
 
 
-def feishu_status(request: Request, conn: Db) -> tuple[dict | None, bool]:
-    return configured_feishu(request.app.state.config, conn)
-
-
-def configured_feishu(config: Config, conn: Connection) -> tuple[dict | None, bool]:
+def configured_feishu(config: Config) -> tuple[dict | None, bool]:
     try:
         feishu = read_feishu_settings(config.secrets_dir)
     except FeishuSettingsUnavailable:
@@ -576,13 +543,14 @@ def configured_feishu(config: Config, conn: Connection) -> tuple[dict | None, bo
             "receive_id": feishu.receive_id,
         }, True
     if feishu is not None:
-        return {"signing_configured": bool(feishu.signing_secret), "keyword": feishu.keyword}, True
-    row = conn.execute("SELECT error FROM system_status WHERE component='channel_feishu'").fetchone()
-    return None, row is not None and row["error"] == "configured"
+        return {"mode": "webhook", "signing_configured": bool(feishu.signing_secret), "keyword": feishu.keyword}, True
+    return None, False
 
 
 @router.put("/settings/feishu")
-def update_feishu_settings(body: FeishuWebhookDraft | FeishuAppDraft, request: Request, conn: Db) -> dict:
+def update_feishu_settings(
+    body: Annotated[FeishuWebhookDraft | FeishuAppDraft, Field(discriminator="mode")], request: Request, conn: Db,
+) -> dict:
     try:
         save_feishu_settings(request.app.state.config.secrets_dir, body.model_dump(exclude_unset=True))
     except OSError:
@@ -598,7 +566,7 @@ def update_settings(body: Settings, request: Request, conn: Db) -> dict:
     with storage.transaction(conn):
         storage.set_settings(conn, changes)
         if changes.get("project_id"):
-            request_refresh(conn, "instances", changes["project_id"])
+            refresh_store.submit(conn, "instances", changes["project_id"], [changes["project_id"]])
     return settings(request, conn)
 
 
@@ -623,7 +591,7 @@ def notifications(
 def test_notification(body: TestNotification, request: Request, conn: Db) -> dict:
     if body.channel == "email" and not body.recipient:
         raise HTTPException(422, "请填写收件地址")
-    if body.channel == "feishu" and not feishu_status(request, conn)[1]:
+    if body.channel == "feishu" and not configured_feishu(request.app.state.config)[1]:
         raise HTTPException(409, "请先在设置中保存飞书机器人配置")
     event_id = f"test-{uuid4().hex}"
     storage.emit(conn, event_id, {"title": "GPU 实验管理台测试通知", "recipient": body.recipient}, [body.channel])
@@ -653,7 +621,7 @@ def read_notification(notification_id: int, conn: Db) -> dict:
 
 @router.get("/instance-history")
 def archived_instances(project_id: Id, conn: Db) -> dict:
-    return {"data": instance_history.list_project(conn, project_id), "success_at": storage.now(), "error": None}
+    return instance_reads.archived_snapshot(conn, project_id)
 
 
 @router.get("/instance-storage")

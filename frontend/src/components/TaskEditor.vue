@@ -6,7 +6,7 @@ import InstanceStorageFields from './InstanceStorageFields.vue'
 import { uniqueLocations, useLocationNames, zoneKey, type CatalogRow } from '../catalog'
 import {
   request, type BootMode, type CardlessSpec, type Channel, type Instance, type InstanceStorageSelection, type NotificationEvent, type Preview, type Schedule,
-  type Spec, type Task, type TaskConfig, type TaskDraft, type TaskKind, type Template, type Zone,
+  type ComputeSpec, type Task, type TaskConfig, type TaskDraft, type TaskKind, type Template, type Zone,
 } from '../api/client'
 import { cardlessProfileLabel, cardlessUnavailable, chargeLabels, errorMessage, instanceLabels, localInput, timeLabel, unixTime, useSnapshot } from '../display'
 
@@ -49,13 +49,11 @@ const capacityRetrySeconds = ref(60)
 const kind = ref<TaskKind>('stock')
 const name = ref('')
 const scheduleType = ref<Schedule['type']>('once')
-const spec = ref<Spec>(blankSpec())
+const spec = ref<ComputeSpec>(blankSpec())
 const zones = ref<Zone[]>([{ region: '', zone: '' }])
 const specFields = ref<InstanceType<typeof SpecFields>>()
 const storageFields = ref<InstanceType<typeof InstanceStorageFields>[]>([])
-const zoneStorageEnabled = ref(true)
 const zoneStorage = ref<Record<string, InstanceStorageSelection>>({})
-const legacySpec = ref('')
 const maxPrice = ref<string | number>('')
 const purchaseLimit = ref(1)
 const skipIfMatch = ref(true)
@@ -72,46 +70,45 @@ const previewedBody = ref('')
 const editorError = ref('')
 const editorPending = ref(false)
 const saving = ref(false)
-const changes = computed(() => ['stock', 'acquire'].includes(kind.value))
-const managedStorage = computed(() => kind.value === 'acquire' && zoneStorageEnabled.value)
-const { state: catalog, fault: catalogError } = useSnapshot<CatalogRow>(computed(() => changes.value ? '/catalog' : null), 30_000)
+const hasMachineSpec = computed(() => kind.value === 'stock' || kind.value === 'acquire')
+const purchasing = computed(() => kind.value === 'acquire')
+const { state: catalog, fault: catalogError } = useSnapshot<CatalogRow>(computed(() => hasMachineSpec.value ? '/catalog' : null), 30_000)
 const locations = computed(() => uniqueLocations(catalog.value.data))
 const { zoneName } = useLocationNames()
-const legacyKey = computed(() => JSON.stringify({ spec: spec.value, zones: zones.value }))
 const instance = computed(() => props.instances.find(item => item.id === instanceId.value))
 const cardlessProfiles = computed(() => instance.value?.cardless_profiles ?? [])
 const hasCapacityRetry = computed(() => kind.value === 'start' && bootMode.value === 'with_gpu' && capacityRetry.value)
-const hasSpot = computed(() => changes.value ? spec.value.charge_type === 'Spot' : instance.value?.charge_type === 'Spot')
+const hasSpot = computed(() => hasMachineSpec.value ? spec.value.charge_type === 'Spot' : instance.value?.charge_type === 'Spot')
 const hasInstance = computed(() => ['start', 'stop', 'shutdown'].includes(kind.value))
 const linkedShutdown = computed(() => ['start', 'acquire'].includes(kind.value) && !hasSpot.value)
 const availableEventOptions = computed(() => eventOptions.filter(event => event.value !== 'idle'
   || (kind.value === 'start' && bootMode.value === 'with_gpu') || kind.value === 'acquire'))
-const liveTemplate = computed(() => changes.value && followsTemplate.value)
+const liveTemplate = computed(() => hasMachineSpec.value && followsTemplate.value)
 const budgetLabel = computed(() => ['Day', 'Month'].includes(spec.value.charge_type) ? '整单金额上限（元）' : '每小时报价上限（元）')
 const step = ref(0)
+const stepLabels = ['对象与规格', '安排与通知', '预览与确认']
 const stepHeading = ref<HTMLElement>()
+const stepError = ref<HTMLElement>()
 const fieldError = ref<'instance' | 'cardless' | 'schedule' | 'shutdown' | 'capacity-retry' | ''>('')
 let previewRequest: AbortController | undefined
 let disposed = false
 
-function blankSpec(): Spec {
-  return { region: '', zone: '', gpu_model: '', gpu: 1, cpu: 0, memory_gb: 0, image_id: '', disks: [], charge_type: 'Postpay' }
+function blankSpec(): ComputeSpec {
+  return { region: '', zone: '', gpu_model: '', gpu: 1, cpu: 0, memory_gb: 0, image_id: '', charge_type: 'Postpay' }
 }
 
 function useSpec(config: TaskConfig) {
-  const { gpu_model, gpu, cpu, memory_gb, image_id, disks, charge_type, quantity } = config
+  const { gpu_model, gpu, cpu, memory_gb, image_id, charge_type, quantity } = config
   spec.value = {
     region: '', zone: '', gpu_model: gpu_model ?? '', gpu: gpu ?? 1, cpu: cpu ?? 0, memory_gb: memory_gb ?? 0,
-    image_id: image_id ?? '', disks: disks?.map(disk => ({ ...disk })) ?? [],
+    image_id: image_id ?? '',
     charge_type: kind.value === 'stock' && charge_type !== 'Spot' ? 'Postpay' : charge_type ?? 'Postpay', quantity,
   }
-  zoneStorageEnabled.value = Array.isArray(config.zone_storage) || !config.gpu_model
   zoneStorage.value = Object.fromEntries((config.zone_storage ?? []).map(item => [zoneKey(item), {
     disks: item.disks.filter(disk => disk.purpose === 'data').map(disk => ({ ...disk })),
     shared_storage: item.shared_storage && { ...item.shared_storage },
   }]))
   zones.value = config.zones?.length ? config.zones.map(({ region, zone }) => ({ region, zone })) : [{ region: '', zone: '' }]
-  legacySpec.value = config.gpu_model && config.zones?.length ? legacyKey.value : ''
 }
 
 watch(() => zones.value.map(zoneKey), keys => {
@@ -200,20 +197,12 @@ function selectTemplate() {
 
 function detachTemplate() {
   followsTemplate.value = false
-  templateNote.value = '规格已复制到当前任务，可独立修改。'
-}
-
-function useManagedStorage() {
-  zoneStorage.value = Object.fromEntries(zones.value.map(zone => [zoneKey(zone), {
-    disks: spec.value.disks.filter(disk => disk.purpose === 'data').map(disk => ({ ...disk })),
-  }]))
-  zoneStorageEnabled.value = true
-  templateNote.value = '请核对各可用区的系统盘与数据盘配置。'
+  templateNote.value = ''
 }
 
 function draft(): TaskDraft {
   const config: TaskConfig = {}
-  if (changes.value) {
+  if (hasMachineSpec.value) {
     const { region: _region, zone: _zone, ...fields } = spec.value
     if (kind.value === 'stock') {
       const { gpu_model, gpu, cpu, memory_gb, charge_type } = fields
@@ -223,10 +212,7 @@ function draft(): TaskDraft {
     }
     if (kind.value === 'acquire') {
       Object.assign(config, { max_price: maxPrice.value, purchase_limit: purchaseLimit.value, skip_if_match: skipIfMatch.value })
-      if (managedStorage.value) {
-        config.disks = []
-        config.zone_storage = zones.value.map(zone => ({ ...zone, ...(zoneStorage.value[zoneKey(zone)] ?? { disks: [] }) }))
-      }
+      config.zone_storage = zones.value.map(zone => ({ ...zone, ...(zoneStorage.value[zoneKey(zone)] ?? { disks: [] }) }))
     }
   }
   if (hasInstance.value) {
@@ -307,7 +293,10 @@ function previousStep() {
 function invalidField(field: typeof fieldError.value, message: string) {
   fieldError.value = field
   editorError.value = message
-  void nextTick(() => document.getElementById('task-' + field)?.focus())
+  void nextTick(() => {
+    const target = field ? document.getElementById('task-' + field) : stepError.value
+    target?.focus()
+  })
 }
 
 function advance() {
@@ -323,16 +312,16 @@ function advance() {
       invalidField('cardless', '请选择可用的无卡开机配置。')
       return
     }
-    const specError = changes.value ? specFields.value?.validate() : ''
+    const specError = hasMachineSpec.value ? specFields.value?.validate() : ''
     if (specError) {
-      editorError.value = specError
+      invalidField('', specError)
       return
     }
-    if (managedStorage.value) {
+    if (purchasing.value) {
       const storageError = storageFields.value.length !== zones.value.length ? '请选择完整的可用区。'
         : storageFields.value.map(field => field.validate()).find(Boolean)
       if (storageError) {
-        editorError.value = storageError
+        invalidField('', storageError)
         return
       }
     }
@@ -386,7 +375,7 @@ async function previewTask() {
       previewedBody.value = payload
     }
   } catch (error) {
-    if (previewRequest === controller) editorError.value = errorMessage(error)
+    if (previewRequest === controller) invalidField('', errorMessage(error))
   } finally {
     if (previewRequest === controller) {
       previewRequest = undefined
@@ -411,7 +400,7 @@ async function saveTask() {
   } catch (error) {
     if (!disposed) {
       if (preview.value?.preview_token) invalidatePreview()
-      editorError.value = errorMessage(error)
+      invalidField('', errorMessage(error))
     }
   } finally {
     saving.value = false
@@ -458,15 +447,13 @@ onScopeDispose(() => {
       <h2 id="task-editor-title">{{ task ? '编辑任务' : '创建任务' }}</h2>
       <ElButton :disabled="saving" @click="emit('close')">关闭编辑</ElButton>
     </header>
-    <ElSteps :active="step" finish-status="success" simple class="task-steps" aria-label="编辑进度">
-      <ElStep title="对象与规格" />
-      <ElStep title="安排与通知" />
-      <ElStep title="预览与确认" />
-    </ElSteps>
-    <h3 ref="stepHeading" tabindex="-1">{{ ['对象与规格', '安排与通知', '预览与确认'][step] }}</h3>
+    <div class="task-progress">
+      <h3 ref="stepHeading" tabindex="-1">{{ stepLabels[step] }}</h3>
+      <progress :value="step + 1" :max="stepLabels.length" aria-label="任务编辑进度" />
+    </div>
 
-    <ElForm v-if="step < 2" label-position="top" class="editor-fields" @submit.prevent="advance">
-      <template v-if="step === 0">
+    <ElForm v-show="step === 0" label-position="top" class="editor-fields" @submit.prevent="advance">
+      <div class="editor-fields">
         <div class="form-grid">
           <ElFormItem label="任务名称">
             <ElInput v-model.trim="name" maxlength="200" required />
@@ -476,7 +463,7 @@ onScopeDispose(() => {
               <ElOption v-for="(label, value) in kindLabels" :key="value" :value="value" :label="label" />
             </ElSelect>
           </ElFormItem>
-          <ElFormItem v-if="changes && templates.length" label="选用模板">
+          <ElFormItem v-if="hasMachineSpec && templates.length" label="选用模板">
             <ElSelect v-model="templateId" :empty-values="[null, undefined]" @change="selectTemplate">
               <ElOption value="" label="从平台目录选择" />
               <ElOption v-for="template in templates" :key="template.id" :value="template.id" :label="template.name" />
@@ -507,10 +494,9 @@ onScopeDispose(() => {
           </ElFormItem>
         </div>
 
-        <template v-if="changes">
+        <template v-if="hasMachineSpec">
           <ElAlert v-if="templateNote" :title="templateNote" :closable="false" type="info" />
-          <div v-if="liveTemplate" class="section-heading">
-            <p class="muted">引用模板第 {{ templateVersion }} 版，后续触发读取最新兼容版本。</p>
+          <div v-if="liveTemplate" class="section-actions">
             <ElButton @click="detachTemplate">复制规格到任务</ElButton>
           </div>
           <ElAlert v-if="templateChanged" title="模板已更新，请重新载入规格并检查计费与预算。" type="warning" :closable="false">
@@ -526,16 +512,12 @@ onScopeDispose(() => {
             <div><ElButton :disabled="liveTemplate || zones.length >= 50" @click="zones.push({ region: '', zone: '' })">添加可用区</ElButton></div>
           </fieldset>
           <SpecFields ref="specFields" v-model="spec" :project-id="projectId" :catalog="catalog.data" :catalog-error="catalogError" :pool-only="kind === 'stock'"
-            :zones="zones" allow-spot require-quantity :require-system-disk="kind === 'acquire'"
-            :disabled="liveTemplate" :legacy="!managedStorage && legacySpec === legacyKey" :managed-storage="managedStorage" />
-          <div v-if="kind === 'acquire' && !managedStorage && !liveTemplate">
-            <ElButton @click="useManagedStorage">使用平台系统盘与按区配置</ElButton>
-          </div>
-          <template v-if="managedStorage">
+            :zones="zones" :disabled="liveTemplate" />
+          <template v-if="purchasing">
             <InstanceStorageFields v-for="(item, index) in zones" :key="zoneKey(item) + ':' + index" ref="storageFields"
               v-model="zoneStorage[zoneKey(item)]" :project-id="projectId" :location="item"
               :gpu-model="spec.gpu_model" :charge-type="spec.charge_type" :image-id="spec.image_id"
-              :disabled="liveTemplate" :heading="(item.zone ? zoneName(item) : `可用区 ${index + 1}`) + '磁盘与存储'" />
+              :disabled="liveTemplate" :heading="(item.zone ? zoneName(item) : `可用区 ${index + 1}`) + ' · 磁盘与存储'" />
           </template>
           <fieldset v-if="kind === 'acquire'">
             <legend>采购预算</legend>
@@ -550,9 +532,15 @@ onScopeDispose(() => {
             </div>
           </fieldset>
         </template>
-      </template>
+      </div>
+      <p v-if="step === 0 && editorError && !fieldError" ref="stepError" tabindex="-1" role="alert" class="step-error">{{ editorError }}</p>
+      <footer class="step-actions">
+        <ElButton type="primary" native-type="submit" :disabled="templateChanged">下一步</ElButton>
+      </footer>
+    </ElForm>
 
-      <template v-else>
+    <ElForm v-if="step === 1" label-position="top" class="editor-fields" @submit.prevent="advance">
+      <div class="editor-fields">
         <fieldset class="editor-fields">
           <legend>预约安排</legend>
           <div class="form-grid">
@@ -623,20 +611,19 @@ onScopeDispose(() => {
             <ElInput v-model.trim="email" type="email" maxlength="254" required />
           </ElFormItem>
         </fieldset>
-      </template>
+      </div>
 
+      <p v-if="editorError && !fieldError" ref="stepError" tabindex="-1" role="alert" class="step-error">{{ editorError }}</p>
       <footer class="step-actions">
-        <ElButton v-if="step === 1" @click="previousStep">上一步</ElButton>
-        <ElButton type="primary" native-type="submit" :disabled="templateChanged">
-          {{ step === 0 ? '下一步' : '预览任务' }}
-        </ElButton>
+        <ElButton @click="previousStep">上一步</ElButton>
+        <ElButton type="primary" native-type="submit" :disabled="templateChanged">预览任务</ElButton>
       </footer>
     </ElForm>
 
-    <div v-else class="editor-fields">
-      <ElAlert v-if="editorError" :title="editorError" :closable="false" type="error" show-icon />
+    <div v-else-if="step === 2" class="editor-fields">
+      <p v-if="editorError" ref="stepError" tabindex="-1" role="alert" class="step-error">{{ editorError }}</p>
       <ElAlert v-if="templateChanged" title="模板版本已变化，请返回更新规格后重新预览。" :closable="false" type="warning" />
-      <ElSkeleton v-if="editorPending" animated :rows="3" aria-label="正在读取服务端预览" />
+      <ElSkeleton v-if="editorPending" animated :rows="3" role="status" aria-label="正在读取服务端预览" />
       <template v-if="preview">
         <ElDescriptions :column="2" border>
           <ElDescriptionsItem label="下一次执行">
@@ -664,7 +651,7 @@ onScopeDispose(() => {
           <ElDescriptionsItem v-if="preview.template_version" label="模板版本">{{ preview.template_version }}</ElDescriptionsItem>
         </ElDescriptions>
         <ElAlert v-if="preview.snapshot_error" :title="preview.snapshot_error" :closable="false" type="warning" />
-        <ul v-if="managedStorage" class="row-list" aria-label="各可用区磁盘与存储">
+        <ul v-if="purchasing" class="row-list" aria-label="各可用区磁盘与存储">
           <li v-for="item in zones" :key="zoneKey(item)">
             <strong>{{ zoneName(item) }}</strong> · 平台系统盘
             <template v-for="(disk, index) in zoneStorage[zoneKey(item)]?.disks" :key="index"> · {{ disk.type }} {{ disk.size_gb }} GB</template>
@@ -703,6 +690,9 @@ onScopeDispose(() => {
 .editor-fields :deep(.el-form-item), .template-save :deep(.el-form-item) { margin-bottom: 0; min-width: 0; }
 .editor-fields :deep(.el-date-editor) { width: 100%; min-width: 0; }
 .editor-fields :deep(.el-checkbox) { margin-inline-end: 16px; }
+.task-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.task-progress progress { width: 5rem; accent-color: var(--accent); }
+.step-error { padding: 8px 12px; color: var(--danger); border-inline-start: 2px solid var(--danger); }
 .step-actions, .template-save {
   display: flex;
   flex-wrap: wrap;
@@ -713,11 +703,9 @@ onScopeDispose(() => {
 .step-actions :deep(.el-button + .el-button), .template-save :deep(.el-button) { margin: 0; }
 .zone-fields { align-items: end; }
 .zone-fields :deep(.el-button) { justify-self: start; }
-.task-editor h3:focus { outline: 2px solid var(--accent); outline-offset: 4px; }
+.task-editor h3:focus, .step-error:focus { outline: 2px solid var(--accent); outline-offset: 4px; }
 @media (max-width: 767px) {
   .editor-fields .form-grid { grid-template-columns: minmax(0, 1fr); }
-  .task-steps { padding: 8px; }
-  .task-steps :deep(.el-step__title) { font-size: 12px; white-space: nowrap; }
   .task-steps :deep(.el-step__arrow) { scale: .65; }
   .step-actions { justify-content: space-between; }
   .step-actions :deep(.el-button) { min-height: 44px; }

@@ -10,7 +10,8 @@ import { copyText } from '../clipboard'
 import InstanceConnections from '../components/InstanceConnections.vue'
 import InstanceIdleSnooze from '../components/InstanceIdleSnooze.vue'
 import InstanceNetwork from '../components/InstanceNetwork.vue'
-import { awaitingInstanceReview, cardlessProfileLabel, cardlessUnavailable, chargeLabels, errorMessage, instanceLabels, localInput, timeLabel, unixTime } from '../display'
+import { awaitingInstanceReview, cardlessProfileLabel, cardlessUnavailable, chargeLabels, errorMessage, instanceLabels, localInput,
+  runAlertType, runDetail, runStatus, runTagType, timeLabel, unixTime } from '../display'
 
 const MetricChart = defineAsyncComponent(() => import('../components/MetricChart.vue'))
 const DashboardCost = defineAsyncComponent(() => import('../components/dashboard/DashboardCost.vue'))
@@ -109,25 +110,6 @@ const lifecycle = computed(() => [
   { label: archived.value === 'missing' ? '发现离开清单' : '确认释放', at: details.value?.archived_at },
   { label: '平台更新', at: details.value?.updated_at },
 ].filter(item => item.at != null).sort((a, b) => a.at! - b.at!))
-const runLabels: Record<string, string> = {
-  queued: '已排队', waiting: '等待中', reconciling: '待核对', manual_review: '待人工核对',
-  succeeded: '已完成', reviewed: '已核对', failed: '失败', expired: '窗口已结束', canceled: '已取消', missed: '已错过',
-}
-function runStatus(run: Run) {
-  if (run.result?.automation_reminded) return '仅提醒'
-  if (run.state === 'waiting' && !run.phase && run.result?.capacity_wait_since) return '等待资源'
-  return runLabels[run.state] ?? run.state
-}
-function runTagType(state: string) {
-  if (state === 'succeeded' || state === 'reviewed') return 'success'
-  if (state === 'failed') return 'danger'
-  if (['reconciling', 'manual_review', 'expired'].includes(state)) return 'warning'
-  return 'info'
-}
-function runAlertType(state: string) {
-  const type = runTagType(state)
-  return type === 'danger' ? 'error' : type
-}
 const runs = shallowRef<Run[]>([])
 const historyError = ref('')
 const historySynced = ref(false)
@@ -496,13 +478,11 @@ async function submitAction() {
 </script>
 
 <template>
-  <div class="instance-breadcrumb">
-    <a :href="overviewLink">实例总览</a>
-    <span aria-hidden="true">/</span>
-    <span>实例详情</span>
-  </div>
+  <nav class="instance-breadcrumb" aria-label="实例导航">
+    <a :href="overviewLink">返回实例总览</a>
+  </nav>
   <ElCard shadow="never" class="detail-card">
-    <div class="detail-heading">
+    <header class="page-heading detail-heading">
       <div>
         <div class="name-line">
           <h1 ref="heading" tabindex="-1" class="instance-detail-title">{{ details?.name || instanceId }}</h1>
@@ -514,9 +494,13 @@ async function submitAction() {
           <span v-if="copyStatus" role="status">{{ copyStatus }}</span>
         </div>
       </div>
-      <ElButton v-if="!archived" :loading="refreshPending" :icon="Refresh" @click="requestRefresh">同步</ElButton>
-    </div>
-    <p class="muted sync-note">{{ archived ? '归档时间' : '实例同步' }} {{ timeLabel(snapshotSync) }}<span v-if="snapshotSync && staleSnapshot"> · 数据待刷新</span></p>
+      <div class="page-actions">
+        <ElButton v-if="details && !archived && details.state === 'Stopped'" type="primary" class="start-action"
+          :disabled="!!operationBlocked" @click="openAction('start', $event.currentTarget)">有卡开机</ElButton>
+        <ElButton v-if="!archived" :loading="refreshPending" :icon="Refresh" @click="requestRefresh">同步</ElButton>
+      </div>
+    </header>
+    <p class="status-line" :data-stale="staleSnapshot">{{ archived ? '归档时间' : '实例同步' }} {{ timeLabel(snapshotSync) }}<span v-if="snapshotSync && staleSnapshot"> · 数据待刷新</span></p>
     <ElButton v-if="details?.release_run_id" link type="primary" @click="emit('showRun', details.release_run_id)">查看释放回执</ElButton>
     <template v-if="details && !archived">
       <div class="appointment-line">
@@ -531,14 +515,11 @@ async function submitAction() {
         </template>
         <a :href="automationLink">实例自动化规则</a>
       </div>
-      <div v-if="details.state === 'Stopped'" class="operation-area">
-        <ElButton type="primary" class="start-action" :disabled="!!operationBlocked"
-          @click="openAction('start', $event.currentTarget)">有卡开机</ElButton>
+      <div v-if="details.state === 'Stopped' && (cardlessProfiles.length || (details.support_without_gpu_start === true && details.charge_type === 'Postpay'))" class="operation-area">
         <ElButton v-if="cardlessProfiles.length" class="start-action" :disabled="!!operationBlocked"
           @click="openAction('start', $event.currentTarget, true)">无卡开机</ElButton>
         <span v-else-if="details.support_without_gpu_start === true && details.charge_type === 'Postpay'" class="muted">{{ cardlessUnavailable(details) }}</span>
       </div>
-      <InstanceConnections :instance="details" :jupyter="jupyter" :stale="staleSnapshot" @jupyter-change="updateJupyter" />
       <div v-if="['Running', 'Stopped'].includes(details.state)" class="operation-area">
         <ElDropdown trigger="click" placement="bottom-start" :disabled="operationMenuBlocked" @command="chooseAction">
           <ElButton ref="menuTrigger" :disabled="operationMenuBlocked" :icon="ArrowDown">更多操作</ElButton>
@@ -558,9 +539,17 @@ async function submitAction() {
           </ElButton>
         </p>
       </div>
-      <p v-if="details.charge_type === 'Spot'" class="muted">抢占式实例无法使用云端关机预约。</p>
+      <p v-if="details.charge_type === 'Spot'" class="status-line">抢占式实例无法使用云端关机预约。</p>
       <p v-else-if="hasAppointmentActions && schedulerUnknown" class="muted" role="status">关机预约状态待核对，同步后可再试。</p>
     </template>
+    <ElAlert v-if="trackedRun" :title="runStatus(trackedRun) + ' · ' + trackedRun.name"
+      :type="runAlertType(trackedRun)" :closable="false" show-icon>
+      <p v-if="runDetail(trackedRun)">{{ runDetail(trackedRun) }}</p>
+      <ElButton type="primary" link @click="emit('showRun', trackedRun.id)">查看运行</ElButton>
+    </ElAlert>
+    <section v-if="details && !archived" class="instance-connect" aria-label="实例连接">
+      <InstanceConnections :instance="details" :jupyter="jupyter" :stale="staleSnapshot" @jupyter-change="updateJupyter" />
+    </section>
   </ElCard>
   <InstanceResizeDialog v-if="resizeOpen && details && !archived" :project-id="projectId" :instance-id="instanceId"
     :instance-name="details.name || instanceId" :operation-block="operationBlocked"
@@ -568,23 +557,16 @@ async function submitAction() {
   <ElAlert v-if="snapshotError" :title="snapshotError" type="warning" :closable="false" show-icon />
   <ElAlert v-if="refreshError" :title="refreshError" type="error" :closable="false" show-icon />
   <p v-if="refreshMessage" role="status">{{ refreshMessage }}</p>
-  <ElAlert v-if="trackedRun" :title="trackedRun.name + ' · ' + runStatus(trackedRun)"
-    :type="runAlertType(trackedRun.state)" :closable="false" show-icon>
-    <p v-if="trackedRun.reason">{{ trackedRun.reason }}</p>
-    <ElButton type="primary" link @click="emit('showRun', trackedRun.id)">查看运行</ElButton>
-  </ElAlert>
   <ElCard v-if="!details" shadow="never">
     <ElSkeleton v-if="loading || detailLoading" animated :rows="3" aria-label="正在读取实例" />
-    <ElEmpty v-else :description="missingDetails">
-      <a :href="overviewLink">返回实例总览</a>
-    </ElEmpty>
+    <ElEmpty v-else :description="missingDetails" />
   </ElCard>
   <ElTabs v-if="details" v-model="activeTab" class="detail-tabs" stretch>
     <ElTabPane label="资源监控" name="monitor" lazy>
       <ElCard shadow="never" class="detail-card">
         <InstanceIdleSnooze v-if="detailResponse?.idle_snooze" :project-id="projectId" :instance-id="instanceId"
           :current="detailResponse.idle_snooze" :now="now" @changed="updateSnooze" />
-        <div class="monitor-toolbar">
+        <div class="monitor-toolbar data-toolbar">
           <ElSelect v-model="selectedMetric" aria-label="监控指标">
             <ElOption v-for="(label, metric) in metricNames" :key="metric" :label="label" :value="metric" />
           </ElSelect>
@@ -595,10 +577,10 @@ async function submitAction() {
             <ElOption v-if="lastRunAnchor" label="上次运行（最多 24 小时）" value="last-run" />
           </ElSelect>
           <ElButton v-if="frozenUntil !== null" type="primary" plain @click="returnToLatest">回到最新</ElButton>
+          <p class="status-line" :data-stale="metricsStale">
+            {{ metricsStale ? '采样已过期' : '最近采样' }} {{ timeLabel(lastSample) }}
+          </p>
         </div>
-        <p class="muted">本实例最近采样 {{ timeLabel(lastSample) }} · 指标同步 {{ timeLabel(lastMetricSync) }}</p>
-        <p v-if="metricsReady" class="muted">采样范围 {{ timeLabel(begin) }} 至 {{ timeLabel(end) }}（北京时间）</p>
-        <ElAlert v-if="metricsStale" title="本实例的采样已过期" type="warning" :closable="false" show-icon />
         <ElAlert v-if="metricError" title="监控读取失败" type="warning" :closable="false" show-icon>
           <p>{{ metricError }}</p>
           <ElButton link type="primary" @click="loadMetrics()">重试</ElButton>
@@ -607,6 +589,10 @@ async function submitAction() {
         <ElEmpty v-if="metricsReady && !metricError && !chartVisited" description="所选时间段暂无采样" :image-size="72" />
         <MetricChart v-if="chartVisited" v-show="metricsReady" :points="filtered" :title="metricNames[selectedMetric]"
           :since="begin" :until="end" :reset-version="chartRevision" @zoomed="frozenUntil = end" />
+        <details v-if="metricsReady" class="disclosure">
+          <summary>采样详情</summary>
+          <p class="status-line">{{ timeLabel(begin) }} 至 {{ timeLabel(end) }}（北京时间） · 指标同步 {{ timeLabel(lastMetricSync) }}</p>
+        </details>
       </ElCard>
     </ElTabPane>
     <ElTabPane label="成本与用量" name="cost" lazy>
@@ -618,15 +604,20 @@ async function submitAction() {
         <ElCard shadow="never" class="detail-card" body-class="metric-container">
           <h2 id="instance-basic-title">基本信息</h2>
           <dl class="facts metric-grid metric-grid--five">
-            <div><dt>项目</dt><dd class="mono">{{ projectId }}</dd></div>
             <div><dt>地域</dt><dd>{{ field(regionName(details.region)) }}</dd></div>
             <div><dt>可用区</dt><dd>{{ field(zoneName(details)) }}</dd></div>
-            <div><dt>平台地域 / 可用区编号</dt><dd class="mono">{{ field(details.region) }} / {{ field(details.zone) }}</dd></div>
             <div><dt>实例类型</dt><dd>{{ field(details.instance_type) }}</dd></div>
             <div><dt>机器类型</dt><dd>{{ field(details.machine_type) }}</dd></div>
             <div><dt>业务组</dt><dd>{{ field(details.business_group) }}</dd></div>
             <div v-if="details.remark"><dt>备注</dt><dd>{{ details.remark }}</dd></div>
           </dl>
+          <details class="disclosure">
+            <summary>平台标识</summary>
+            <dl class="facts metric-grid">
+              <div><dt>项目 ID</dt><dd class="mono">{{ projectId }}</dd></div>
+              <div><dt>地域 / 可用区编号</dt><dd class="mono">{{ field(details.region) }} / {{ field(details.zone) }}</dd></div>
+            </dl>
+          </details>
         </ElCard>
         <ElCard shadow="never" class="detail-card" body-class="metric-container">
           <h2 id="instance-compute-title">计算与系统</h2>
@@ -679,7 +670,7 @@ async function submitAction() {
           <div><dt>累计用量</dt><dd>{{ usage(details.usage_seconds) }}</dd></div>
           <div><dt>自动续费</dt><dd>{{ flag(details.auto_renew) }}</dd></div>
           <div><dt>已过期</dt><dd>{{ flag(details.is_expired) }}</dd></div>
-          <div><dt>关机预约</dt><dd>{{ appointment }}</dd></div>
+            <div v-if="archived"><dt>关机预约</dt><dd>{{ appointment }}</dd></div>
           <div v-if="details.gpu_mode === 'without_gpu'">
             <dt>无卡算力单价</dt><dd>{{ details.cardless_hourly_cny == null ? '待核价' : field(details.cardless_hourly_cny, ' 元/小时') }}
               <span v-if="details.cardless_rate_source"> · {{ details.cardless_rate_source === 'account' ? '账号价' : '官方标准价' }}</span>
@@ -702,8 +693,8 @@ async function submitAction() {
         <ul v-if="runs.length" class="row-list">
           <li v-for="run in runs.slice(0, 8)" :key="run.id" class="instance-run">
             <ElButton link type="primary" class="run-link" @click="emit('showRun', run.id)">{{ run.name }}</ElButton>
-            <ElTag :type="runTagType(run.state)">{{ runStatus(run) }}</ElTag>
-            <span class="muted">{{ timeLabel(run.updated_at) }}<template v-if="run.reason"> · {{ run.reason }}</template></span>
+            <ElTag :type="runTagType(run)">{{ runStatus(run) }}</ElTag>
+            <span class="muted">{{ timeLabel(run.business?.observed_at ?? run.updated_at) }}</span>
           </li>
         </ul>
         <p v-else-if="!historyError" class="muted">{{ historySynced ? '暂无操作记录。' : '正在读取操作记录…' }}</p>
@@ -770,7 +761,7 @@ async function submitAction() {
 .detail-heading > div { min-width: 0; }
 .instance-detail-title { overflow-wrap: anywhere; }
 .detail-meta { margin-top: 4px; }
-.sync-note { font-size: .875rem; }
+.instance-connect { border-top: 1px solid var(--line); padding-block-start: 12px; }
 .appointment-line { min-height: 30px; }
 .appointment-line strong { margin-left: 4px; font-weight: 650; }
 .appointment-line .el-button + .el-button { margin-left: 0; }

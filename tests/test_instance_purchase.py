@@ -19,7 +19,10 @@ from gpu_console.worker.tasks import TaskRunner
 
 SPEC = {
     "region": "r1", "zone": "z1", "gpu_model": "RTX4090", "gpu": 1, "cpu": 16, "memory_gb": 64,
-    "cpu_platform": "AMD", "image_id": "image1", "charge_type": "Day", "quantity": 2,
+    "image_id": "image1", "charge_type": "Day", "quantity": 2,
+}
+RESOLVED = SPEC | {
+    "cpu_platform": "Amd/Auto",
     "disks": [{"purpose": "system", "type": "CLOUD_SSD", "size_gb": 80}],
 }
 
@@ -117,7 +120,7 @@ def test_quote_and_create_through_authenticated_http(tmp_path):
         ready = client.get(quote_path).json()
         assert ready["state"] == "ready"
         assert ready["price"] == "40.50" and ready["expires_at"] - ready["quoted_at"] == 300
-        assert cloud.reads == [(action, SPEC | {"project_id": "p1"}) for action in ("capacity", "quote")]
+        assert cloud.reads == [(action, RESOLVED | {"project_id": "p1"}) for action in ("capacity", "quote")]
         assert cloud.writes == []
         purchase = {"quote_id": ready["id"], "request_id": "request-one"}
         assert client.post("/api/instances", json=purchase).status_code == 403
@@ -220,7 +223,7 @@ def test_unknown_create_keeps_reservation_and_reconciles_after_restart(runtime):
     cloud.price = Decimal("39")
     cloud.creation_error = CloudError("503", uncertain=True, retryable=True)
     TaskRunner(store, cloud).tick()
-    assert cloud.writes == [(SPEC | {"project_id": "p1"}, run["id"])]
+    assert cloud.writes == [(RESOLVED | {"project_id": "p1"}, run["id"])]
     reconciling = store.get_run(run["id"])
     assert reconciling["state"] == "reconciling"
     assert reconciling["operations"][0]["state"] == "reserved"
@@ -231,7 +234,7 @@ def test_unknown_create_keeps_reservation_and_reconciles_after_restart(runtime):
     competing = store.submit_purchase(quote(store, clock, worker)["id"], "request-two")
     restarted.tick()
     assert "未决采购" in store.get_run(competing["id"])["reason"]
-    cloud.instances_readback = [SPEC | {
+    cloud.instances_readback = [RESOLVED | {
         "id": "created", "project_id": "p1", "remark": run["id"], "state": "Running", "gpu_mode": "with_gpu",
     }]
     clock.now += 20
@@ -271,7 +274,7 @@ def test_restore_of_pre_purchase_backup_invalidates_preexisting_quote(runtime, t
     with pytest.raises(InstanceActionUnavailable, match="只读或恢复核对"):
         store.submit_purchase(confirmed["id"], "request-one")
     confirm_restore(store.path, "已核对模拟云端的订单和实例")
-    with pytest.raises(InstanceActionUnavailable, match="请重新询价"):
+    with pytest.raises(InstanceActionUnavailable, match="请重新获取报价"):
         store.submit_purchase(confirmed["id"], "request-one")
     assert TaskRunner(store, cloud).tick() == 0
     assert len(cloud.writes) == 1
@@ -279,7 +282,6 @@ def test_restore_of_pre_purchase_backup_invalidates_preexisting_quote(runtime, t
 
 def test_auto_cpu_tries_official_platforms_and_pins_the_quote(runtime, monkeypatch):
     store, clock, cloud, worker = runtime
-    spec = {key: value for key, value in SPEC.items() if key != "cpu_platform"}
     attempts = []
 
     def capacity(candidate):
@@ -289,8 +291,10 @@ def test_auto_cpu_tries_official_platforms_and_pins_the_quote(runtime, monkeypat
     monkeypatch.setattr(cloud, "capacity", capacity)
     with storage.connect(store.path) as conn:
         with pytest.raises(ValueError, match="平台目录没有"):
-            instance_quotes.create(conn, "p1", spec | {"cpu": 32}, clock())
-        queued = instance_quotes.create(conn, "p1", spec, clock())
+            instance_quotes.create(conn, "p1", SPEC | {"cpu": 32}, clock())
+        with pytest.raises(ValueError, match="cpu_platform"):
+            instance_quotes.create(conn, "p1", SPEC | {"cpu_platform": "Intel/Auto"}, clock())
+        queued = instance_quotes.create(conn, "p1", SPEC, clock())
     assert worker.tick()
     assert attempts == [("Amd/Auto", 1, 16, 64), ("Intel/Auto", 1, 16, 64)]
     run = store.submit_purchase(queued["id"], "auto-cpu")

@@ -2,7 +2,7 @@
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import { Clock, WarningFilled } from '@element-plus/icons-vue'
 import { notificationHref, query, request, type Run, type Task } from '../api/client'
-import { errorMessage, timeLabel } from '../display'
+import { errorMessage, runDetail, runStatus, timeLabel } from '../display'
 
 const props = defineProps<{ projectId: string }>()
 const emit = defineEmits<{ selectRun: [id: string] }>()
@@ -16,13 +16,6 @@ const taskLink = computed(() => {
   }
   return ''
 })
-const exceptionLabels: Record<string, string> = {
-  manual_review: '待人工核对',
-  reconciling: '正在核对',
-  failed: '运行失败',
-  expired: '执行已过期',
-  missed: '已错过执行',
-}
 let controller: AbortController | undefined
 
 async function refresh() {
@@ -76,12 +69,9 @@ onScopeDispose(() => {
       <ElIcon class="dashboard-run-icon" aria-hidden="true"><WarningFilled /></ElIcon>
       <div class="dashboard-run-text">
         <p class="dashboard-run-summary">
-          <strong>{{ recent.business?.label ?? exceptionLabels[recent.state] ?? '待处理' }}</strong> · {{ recent.name }}
+          <strong>{{ runStatus(recent) }}</strong> · {{ recent.name }}
         </p>
-        <p v-if="recent.business?.detail ?? recent.reason" class="dashboard-run-reason">
-          {{ recent.business?.detail ?? recent.reason }}
-        </p>
-        <p class="mono muted">更新于 {{ timeLabel(recent.business?.observed_at ?? recent.updated_at) }}</p>
+        <p v-if="runDetail(recent)" class="dashboard-run-reason">{{ runDetail(recent) }}</p>
       </div>
       <a v-if="taskLink" class="dashboard-run-link" :href="taskLink">编辑任务</a>
       <ElButton v-else type="warning" link @click="emit('selectRun', recent.id)">查看运行</ElButton>

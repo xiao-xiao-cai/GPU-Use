@@ -1,7 +1,6 @@
 """Track evidence that closes the GPU idle episode described by a site notice."""
 
 import json
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from sqlite3 import Connection
@@ -12,7 +11,6 @@ from gpu_console.application.task_config import includes_event
 
 SAMPLE_FRESHNESS = 120
 MAX_SAMPLE_GAP = 90
-LEGACY_THRESHOLD = re.compile(r" 的全部卡利用率已连续 \d+ 分钟低于 ([0-9.eE+\-]+)%。$")
 
 
 @dataclass(frozen=True)
@@ -20,8 +18,8 @@ class IdleNotice:
     started_at: int
     first_idle_at: int
     confirmed_at: int
-    threshold: float | None
-    gpu_count: int | None
+    threshold: float
+    gpu_count: int
 
 
 def initialize(conn: Connection) -> None:
@@ -55,18 +53,10 @@ def notice_context(event_id: str, payload: dict) -> IdleNotice | None:
     if type(confirmed_at) is not int or not 0 < started_at <= first_idle_at <= confirmed_at:
         return None
     threshold = payload.get("idle_threshold")
-    if threshold is None and isinstance(payload.get("message"), str):
-        match = LEGACY_THRESHOLD.search(payload["message"])
-        if match:
-            try:
-                threshold = float(match[1])
-            except ValueError:
-                pass
-    if type(threshold) not in (int, float) or not 0 <= threshold <= 100:
-        threshold = None
     gpu_count = payload.get("gpu_count")
-    return IdleNotice(started_at, first_idle_at, confirmed_at, threshold,
-                      gpu_count if type(gpu_count) is int and gpu_count > 0 else None)
+    if type(threshold) not in (int, float) or not 0 <= threshold <= 100 or type(gpu_count) is not int or gpu_count <= 0:
+        return None
+    return IdleNotice(started_at, first_idle_at, confirmed_at, threshold, gpu_count)
 
 
 def complete_cards(cards: dict[str, float], expected: int) -> bool:
@@ -99,7 +89,7 @@ def delivery_hold(
         return None
     context = notice_context(row["event_id"], payload)
     if context is None:
-        return None
+        return "skipped", "缺少有效的空闲采样凭据"
     project_id, instance_id = payload["project_id"], payload["instance_id"]
     ended = conn.execute(
         "SELECT 1 FROM idle_notice_resolutions WHERE notification_id=?", (row["id"],),
@@ -126,10 +116,10 @@ def active_sample(
     conn: Connection, project_id: str, instance_id: str, context: IdleNotice, timestamp: int,
 ) -> int | None:
     row = conn.execute(
-        """SELECT s.last_sample_at FROM idle_state s LEFT JOIN idle_episodes e
+        """SELECT s.last_sample_at FROM idle_state s JOIN idle_episodes e
                ON e.project_id=s.project_id AND e.instance_id=s.instance_id AND e.started_at=s.started_at
            WHERE s.project_id=? AND s.instance_id=? AND s.started_at=?
-                 AND COALESCE(e.episode_at,s.first_idle_at)=? AND s.first_idle_at IS NOT NULL
+                 AND e.episode_at=? AND s.first_idle_at IS NOT NULL
                  AND s.last_sample_at BETWEEN ? AND ?""",
         (project_id, instance_id, context.started_at, context.first_idle_at,
          max(context.confirmed_at, timestamp - SAMPLE_FRESHNESS), timestamp),
@@ -165,14 +155,13 @@ def observe(
             outcome = "stopped"
         elif state == "Running" and type(boot) is int and context.started_at < boot <= timestamp and boot >= context.confirmed_at:
             outcome = "new_boot"
-        elif state == "Running" and boot == context.started_at and context.threshold is not None:
-            gpu_count = row.get("gpu")
-            if type(gpu_count) is not int or context.gpu_count not in (None, gpu_count):
+        elif state == "Running" and boot == context.started_at:
+            if row.get("gpu") != context.gpu_count:
                 continue
             recovered_at = min((
                 sampled_at for sampled_at, cards in samples[instance_id].items()
                 if context.confirmed_at < sampled_at <= timestamp and timestamp - sampled_at <= SAMPLE_FRESHNESS
-                and complete_cards(cards, gpu_count) and max(cards.values()) >= context.threshold
+                and complete_cards(cards, context.gpu_count) and max(cards.values()) >= context.threshold
             ), default=None)
             if recovered_at is not None:
                 outcome, observed_at = "recovered", recovered_at

@@ -14,21 +14,21 @@ TOKEN_PATTERN = re.compile(r"gpu_mcp_[A-Za-z0-9_-]{43}")
 KEY_ID_PATTERN = r"^[0-9a-f]{32}$"
 USAGE_INTERVAL = 300
 SCHEMA = """
-    CREATE TABLE mcp_credentials (
+    CREATE TABLE IF NOT EXISTS mcp_credentials (
         id INTEGER PRIMARY KEY,
         credential_id TEXT NOT NULL UNIQUE,
         token_hash TEXT NOT NULL UNIQUE,
         created_at INTEGER NOT NULL,
-        key_id TEXT UNIQUE,
-        name TEXT NOT NULL DEFAULT '旧版 MCP Key',
-        manage INTEGER NOT NULL DEFAULT 1,
-        ssh INTEGER NOT NULL DEFAULT 1,
+        key_id TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        manage INTEGER NOT NULL CHECK(manage IN (0,1)),
+        ssh INTEGER NOT NULL CHECK(ssh IN (0,1)),
         expires_at INTEGER,
         last_used_at INTEGER,
         revoked_at INTEGER
     )
 """
-ACTIVE = "key_id IS NOT NULL AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)"
+ACTIVE = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)"
 
 
 @dataclass(frozen=True)
@@ -43,23 +43,7 @@ current_principal: ContextVar[Principal | None] = ContextVar("gpu_mcp_principal"
 
 
 def initialize(conn: sqlite3.Connection) -> None:
-    with storage.transaction(conn):
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(mcp_credentials)")}
-        if not columns:
-            conn.execute(SCHEMA)
-        elif "key_id" not in columns:
-            conn.execute("ALTER TABLE mcp_credentials RENAME TO legacy_mcp_credentials")
-            conn.execute(SCHEMA)
-            conn.execute("""
-                INSERT INTO mcp_credentials(id,credential_id,token_hash,created_at,key_id)
-                SELECT 2,credential_id,token_hash,created_at,credential_id FROM legacy_mcp_credentials
-            """)
-            conn.execute("DROP TABLE legacy_mcp_credentials")
-        # ID 1 is reserved for the singleton on releases predating multi-key support.
-        conn.execute("""
-            UPDATE mcp_credentials SET id=MAX(2,(SELECT MAX(id)+1 FROM mcp_credentials)),key_id=credential_id
-            WHERE id=1 AND key_id IS NULL
-        """)
+    conn.execute(SCHEMA)
 
 
 def clear_on_restore(conn: sqlite3.Connection) -> None:
@@ -120,7 +104,7 @@ def _public(row: sqlite3.Row, now: int) -> dict:
 def list_keys(conn: sqlite3.Connection) -> list[dict]:
     now = storage.now()
     return [_public(row, now) for row in conn.execute(
-        "SELECT * FROM mcp_credentials WHERE key_id IS NOT NULL ORDER BY created_at DESC,id DESC"
+        "SELECT * FROM mcp_credentials ORDER BY created_at DESC,id DESC"
     )]
 
 
@@ -145,8 +129,8 @@ def issue(
     if key_id is None:
         key_id = secrets.token_hex(16)
         conn.execute("""
-            INSERT INTO mcp_credentials(id,credential_id,token_hash,created_at,key_id,name,manage,ssh,expires_at)
-            VALUES ((SELECT MAX(2,COALESCE(MAX(id),0)+1) FROM mcp_credentials),?,?,?,?,?,?,?,?)
+            INSERT INTO mcp_credentials(credential_id,token_hash,created_at,key_id,name,manage,ssh,expires_at)
+            VALUES (?,?,?,?,?,?,?,?)
         """, (generation, _digest(token), now, key_id, name, manage, ssh, expires))
     else:
         previous = _key(conn, key_id)

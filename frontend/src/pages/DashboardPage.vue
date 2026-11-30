@@ -52,11 +52,10 @@ function changeAvailability(nextSource: AvailabilitySource, key = '', cards: Car
 
 <template>
   <div class="dashboard-page">
-    <div class="page-heading">
+    <header class="page-heading">
       <h1>数据看板</h1>
-      <span class="muted">北京时间</span>
-    </div>
-    <ElTabs :model-value="tab" @update:model-value="openTab">
+    </header>
+    <ElTabs :model-value="tab" aria-label="看板视图" @update:model-value="openTab">
       <ElTabPane label="我的用量" name="usage">
         <DashboardUsage v-if="tab === 'usage'" :project-id="projectId" :range="range" @change-range="changeRange" />
       </ElTabPane>

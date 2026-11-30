@@ -6,7 +6,7 @@ from pathlib import Path
 from gpu_console import storage
 from gpu_console.adapters.compshare import CloudError
 from gpu_console.application.purchase_options import BLOCK_ZONES
-from gpu_console.storage import storage_cost
+from gpu_console.storage import refresh, storage_cost
 from gpu_console.storage import instance_assets as assets
 from gpu_console.worker.collection import _save_snapshot
 
@@ -52,12 +52,13 @@ class AssetCollector:
         with storage.connect(self.path) as conn:
             projects = sorted({item["id"] for item in storage.snapshot(conn, "projects")["data"]})
             locations = storage.snapshot(conn, "locations")["data"]
-            pending = {row["scope"] for row in conn.execute("SELECT scope FROM refresh_requests WHERE kind='storage'")}
+            pending = {scope: through_id for (kind, scope), through_id in refresh.pending(conn).items()
+                       if kind == "storage"}
         project_id = min(projects, key=lambda pid: self.attempts.get(pid, 0), default=None)
         if pending:
             project_id = min(pending, key=lambda pid: self.attempts.get(pid, 0))
         if project_id and (project_id in pending or now - self.attempts.get(project_id, 0) >= assets.SYNC_SECONDS):
-            self.poll_storage(project_id, locations)
+            self.poll_storage(project_id, locations, through_id=pending.get(project_id, 0))
             self.attempts[project_id] = storage.now()
         self.probe_capacity(projects, storage.now())
         self.quote_storage(projects, storage.now())
@@ -67,7 +68,7 @@ class AssetCollector:
                 conn.execute("DELETE FROM storage_prices WHERE checked_at<?", (now - 60 * 86400,))
             self.last_trim = now
 
-    def poll_storage(self, project_id: str, locations: list[dict]) -> None:
+    def poll_storage(self, project_id: str, locations: list[dict], *, through_id: int = 0) -> None:
         with storage.connect(self.path) as conn:
             previous = storage.snapshot(conn, "storage", project_id)["data"]
             instances = storage.snapshot(conn, "instances", project_id)
@@ -130,7 +131,8 @@ class AssetCollector:
                             resource["mounted_instance_ids"] = None
                 rows.extend(fallback.values())
         with storage.connect(self.path) as conn, storage.transaction(conn):
-            _save_snapshot(conn, "storage", project_id, rows, storage.now(), "；".join(errors) if errors else None)
+            _save_snapshot(conn, "storage", project_id, rows, storage.now(), "；".join(errors) if errors else None,
+                           through_id)
             storage_cost.observe(conn, project_id, observations, estimate_costs=self.estimate_costs)
 
     def probe_capacity(self, projects: list[str], now: int) -> None:

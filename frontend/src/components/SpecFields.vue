@@ -1,25 +1,20 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, toRef, watch } from 'vue'
-import type { ChargeType, Disk, Spec, Zone } from '../api/client'
+import type { ChargeType, ComputeSpec, Zone } from '../api/client'
 import { useImages } from '../api/images'
-import { billingMatches, comboKey, commonValues, diskBounds, imageKinds, imageLabels, specLabel,
+import { billingMatches, comboKey, commonValues, imageKinds, imageLabels, specLabel,
   uniqueLocations, useLocationNames, zoneKey, type CatalogRow } from '../catalog'
-import { chargeLabels, timeLabel } from '../display'
+import { chargeLabels, poolName, timeLabel } from '../display'
 import ImagePicker from './ImagePicker.vue'
 import LocationFields from './LocationFields.vue'
 
-const spec = defineModel<Spec>({ required: true })
+const spec = defineModel<ComputeSpec>({ required: true })
 const props = defineProps<{
   projectId: string
   catalog: CatalogRow[]
   catalogError?: string | null
   zones?: Zone[]
-  allowSpot?: boolean
-  requireQuantity?: boolean
-  requireSystemDisk?: boolean
-  managedStorage?: boolean
   disabled?: boolean
-  legacy?: boolean
   poolOnly?: boolean
 }>()
 
@@ -30,8 +25,9 @@ const scopeGroups = computed(() => scopes.value.map(location =>
   props.catalog.filter(row => row.region === location.region && row.zone === location.zone)))
 const allScopes = computed(() => scopes.value.length > 0 && scopes.value.every(({ region, zone }) => region && zone))
 const termBilling = computed(() => ['Day', 'Month'].includes(spec.value.charge_type))
-const charges = computed(() => (Object.keys(chargeLabels) as ChargeType[]).filter(charge =>
-  (props.allowSpot || charge !== 'Spot') && (!props.poolOnly || charge === 'Postpay' || charge === 'Spot') && allScopes.value
+const supportedCharges: ChargeType[] = ['Postpay', 'Day', 'Month', 'Spot']
+const charges = computed(() => supportedCharges.filter(charge =>
+  (!props.poolOnly || charge === 'Postpay' || charge === 'Spot') && allScopes.value
   && scopeGroups.value.every(group => group.some(row => billingMatches(row, charge)))))
 const billingRows = computed(() => scopeGroups.value.map(rows => rows.filter(row => billingMatches(row, spec.value.charge_type))))
 const gpuModels = computed(() => commonValues(billingRows.value.map(rows => rows.map(row => row.gpu_model)), value => value).sort())
@@ -69,37 +65,12 @@ function setCombination(key: string) {
   Object.assign(spec.value, fields)
 }
 
-function diskTypes(purpose: string) {
-  return commonValues(modelRows.value.map(rows => rows.flatMap(row => (row.disks ?? [])
-    .filter(item => item.purpose === purpose).map(item => item.type))), value => value)
-    .filter(type => diskBounds(modelRows.value, { purpose, type, size_gb: 0 })).sort()
-}
-
-function addDisk(purpose: 'system' | 'data') {
-  const type = diskTypes(purpose)[0]
-  if (!type) return
-  const disk = { purpose, type, size_gb: 0 }
-  changeDisk(disk, type)
-  spec.value.disks.push(disk)
-}
-
-function changeDisk(disk: Disk, type: string) {
-  disk.type = type
-  const bounds = diskBounds(modelRows.value, disk)
-  if (bounds && (disk.size_gb < bounds.min || disk.size_gb > bounds.max)) disk.size_gb = bounds.min
-}
-
 function reconcile() {
   const before = JSON.stringify(spec.value)
   if (!allScopes.value) return
   if (!charges.value.includes(spec.value.charge_type) && charges.value[0]) spec.value.charge_type = charges.value[0]
   if (!gpuModels.value.includes(spec.value.gpu_model)) spec.value.gpu_model = ''
   setCombination(combination.value)
-  for (const disk of props.managedStorage ? [] : spec.value.disks) {
-    const bounds = diskBounds(modelRows.value, disk)
-    if (!bounds) disk.type = ''
-    if (!bounds || disk.size_gb < bounds.min || disk.size_gb > bounds.max) disk.size_gb = 0
-  }
   if (JSON.stringify(spec.value) !== before) note.value = '和当前目录冲突的规格已清除，请检查并重新选择。'
 }
 
@@ -121,7 +92,6 @@ function changeModel(model: string) {
   note.value = ''
   spec.value.gpu_model = model
   reconcile()
-  if (!props.managedStorage && props.requireSystemDisk && !spec.value.disks.some(disk => disk.purpose === 'system')) addDisk('system')
 }
 
 function validate() {
@@ -131,20 +101,13 @@ function validate() {
     return '请选择所有可用区均支持的 GPU 和计算规格。'
   }
   if (props.poolOnly) return ''
-  if (props.legacy) return ''
-  if (!imageOptions.value.some(item => item.id === spec.value.image_id)) return '请选择所有可用区可见的镜像。'
-  if (props.requireQuantity && termBilling.value && (!Number.isInteger(spec.value.quantity) || !spec.value.quantity)) {
+  if (!imageOptions.value.some(item => item.id === spec.value.image_id)) {
+    if (images.pending.value) return '正在读取镜像目录，请稍候。'
+    if (images.error.value) return images.error.value
+    return '请选择所有可用区可见的镜像。'
+  }
+  if (termBilling.value && (!Number.isInteger(spec.value.quantity) || !spec.value.quantity)) {
     return '请填写购买时长。'
-  }
-  if (props.managedStorage) return ''
-  if (props.requireSystemDisk && spec.value.disks.filter(item => item.purpose === 'system').length !== 1) {
-    return '请选择一个系统盘。'
-  }
-  for (const disk of spec.value.disks) {
-    const bounds = diskBounds(modelRows.value, disk)
-    if (!bounds || !Number.isInteger(disk.size_gb) || disk.size_gb < bounds.min || disk.size_gb > bounds.max) {
-      return '请核对磁盘类型和容量范围。'
-    }
   }
   return ''
 }
@@ -161,17 +124,18 @@ defineExpose({ changeScope, validate })
       <ElFormItem :label="poolOnly ? '资源池' : '计费方式'" required>
         <ElSelect :model-value="spec.charge_type" :disabled="disabled || !allScopes" @change="changeCharge">
           <ElOption v-if="!charges.includes(spec.charge_type)" :value="spec.charge_type" :label="chargeLabels[spec.charge_type]" disabled />
-          <ElOption v-for="charge in charges" :key="charge" :value="charge" :label="poolOnly ? (charge === 'Spot' ? '抢占池' : '独占池') : chargeLabels[charge]" />
+          <ElOption v-for="charge in charges" :key="charge" :value="charge"
+            :label="poolOnly ? poolName(charge === 'Spot' ? 'spot' : 'uhost') : chargeLabels[charge]" />
         </ElSelect>
       </ElFormItem>
-      <ElFormItem v-if="requireQuantity && termBilling" :label="`购买时长（${spec.charge_type === 'Day' ? '天' : '月'}）`" required>
+      <ElFormItem v-if="!poolOnly && termBilling" :label="`购买时长（${spec.charge_type === 'Day' ? '天' : '月'}）`" required>
         <ElInputNumber v-model="spec.quantity" :min="1" :max="3650" :step="1" :disabled="disabled" />
       </ElFormItem>
       <ElFormItem label="GPU 型号" required>
         <ElSelect :model-value="spec.gpu_model || undefined" :disabled="disabled || !gpuModels.length" filterable
           placeholder="选择 GPU 型号" @change="changeModel">
           <ElOption v-if="spec.gpu_model && !gpuModels.includes(spec.gpu_model)" :value="spec.gpu_model"
-            :label="spec.gpu_model + '（原配置）'" disabled />
+            :label="spec.gpu_model + '（不可用）'" disabled />
           <ElOption v-for="model in gpuModels" :key="model" :value="model" :label="model" />
         </ElSelect>
       </ElFormItem>
@@ -179,7 +143,7 @@ defineExpose({ changeScope, validate })
         <ElSelect :model-value="spec.cpu ? combination : undefined" :disabled="disabled || !combinations.length"
           placeholder="选择计算规格" filterable @change="setCombination">
           <ElOption v-if="spec.cpu && !combinations.some(item => comboKey(item) === combination)" :value="combination"
-            :label="specLabel(spec) + '（原配置）'" disabled />
+            :label="specLabel(spec) + '（不可用）'" disabled />
           <ElOption v-for="option in combinations" :key="comboKey(option)" :value="comboKey(option)" :label="specLabel(option)" />
         </ElSelect>
       </ElFormItem>
@@ -204,27 +168,6 @@ defineExpose({ changeScope, validate })
     <p v-if="allScopes && charges.length && !gpuModels.length" role="status">所选可用区没有共同 GPU 型号，请调整可用区或计费方式。</p>
     <p v-else-if="spec.gpu_model && allScopes && !combinations.length" role="status">没有共同计算规格，请调整可用区或 GPU 型号。</p>
     <p v-if="note" class="muted" role="status">{{ note }}</p>
-    <template v-if="!poolOnly && !managedStorage">
-    <div v-for="(disk, index) in spec.disks" :key="index" class="form-grid spec-disk">
-      <ElFormItem :label="disk.purpose === 'system' ? '系统盘类型' : '数据盘类型'" required>
-        <ElSelect :model-value="disk.type || undefined" :disabled="disabled || !diskTypes(disk.purpose).length"
-          placeholder="选择磁盘类型" @change="(type: string) => changeDisk(disk, type)">
-          <ElOption v-if="disk.type && !diskTypes(disk.purpose).includes(disk.type)" :value="disk.type" :label="disk.type + '（原配置）'" disabled />
-          <ElOption v-for="type in diskTypes(disk.purpose)" :key="type" :value="type" :label="type" />
-        </ElSelect>
-      </ElFormItem>
-      <ElFormItem label="容量（GB）" required>
-        <ElInputNumber v-model="disk.size_gb" :min="diskBounds(modelRows, disk)?.min"
-          :max="diskBounds(modelRows, disk)?.max" :step="1" :disabled="disabled || !disk.type" />
-      </ElFormItem>
-      <ElButton :disabled="disabled" @click="spec.disks.splice(index, 1)">移除磁盘</ElButton>
-    </div>
-    <div>
-      <ElButton v-if="!spec.disks.some(item => item.purpose === 'system')" :disabled="disabled || !diskTypes('system').length"
-        @click="addDisk('system')">添加系统盘</ElButton>
-      <ElButton :disabled="disabled || spec.disks.length >= 10 || !diskTypes('data').length" @click="addDisk('data')">添加数据盘</ElButton>
-    </div>
-    </template>
   </fieldset>
 </template>
 
@@ -240,8 +183,6 @@ defineExpose({ changeScope, validate })
 .spec-fields > legend { margin-bottom: 8px; padding: 0; font-weight: 650; }
 .spec-fields :deep(.el-form-item) { min-width: 0; margin-bottom: 0; }
 .spec-fields :deep(.el-input-number) { max-width: 100%; }
-.spec-disk { align-items: end; }
-.spec-disk > .el-button { justify-self: start; }
 .image-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
 .image-status p, .image-status ul { margin: 0; }
 .image-status details { flex-basis: 100%; }

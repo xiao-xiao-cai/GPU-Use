@@ -1,4 +1,4 @@
-"""Online SQLite copies and deliberate recovery from older snapshots."""
+"""SQLite backups and deliberate recovery of persisted console state."""
 
 import fcntl
 import os
@@ -39,19 +39,24 @@ def copy_database(source: Path, destination: Path) -> None:
 
 
 def backup(path: Path, output: Path) -> int:
+    with process_lock(path.parent, ".maintenance.lock", shared=True):
+        return backup_locked(path, output)
+
+
+def backup_locked(path: Path, output: Path) -> int:
+    """Create a coherent backup while the caller holds the maintenance lock."""
     if output.exists() or output.resolve() == path.resolve():
         raise ValueError("备份目标须为不存在的文件")
     output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     timestamp = storage.now()
-    with process_lock(path.parent, ".maintenance.lock", shared=True):
-        with TemporaryDirectory(dir=output.parent) as temp:
-            copy = Path(temp) / "backup.sqlite3"
-            os.close(os.open(copy, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            copy_database(path, copy)
-            with storage.connect(copy) as conn, storage.transaction(conn):
-                conn.execute("CREATE TABLE gpu_backup_metadata (backup_at INTEGER NOT NULL)")
-                conn.execute("INSERT INTO gpu_backup_metadata VALUES (?)", (timestamp,))
-            os.link(copy, output)
+    with TemporaryDirectory(dir=output.parent) as temp:
+        copy = Path(temp) / "backup.sqlite3"
+        os.close(os.open(copy, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        copy_database(path, copy)
+        with storage.connect(copy) as conn, storage.transaction(conn):
+            conn.execute("CREATE TABLE gpu_backup_metadata (backup_at INTEGER NOT NULL)")
+            conn.execute("INSERT INTO gpu_backup_metadata VALUES (?)", (timestamp,))
+        os.link(copy, output)
     return timestamp
 
 
@@ -76,6 +81,7 @@ def restore(path: Path, source: Path) -> tuple[int, int]:
             storage.initialize(prepared)
             with storage.connect(prepared) as conn, storage.transaction(conn):
                 conn.execute("DROP TABLE gpu_backup_metadata")
+                conn.execute("DROP TABLE IF EXISTS gpu_migration_install")
                 conn.execute("DELETE FROM sessions")
                 conn.execute("DELETE FROM login_attempts")
                 mcp_auth.clear_on_restore(conn)
@@ -103,7 +109,12 @@ def restore(path: Path, source: Path) -> tuple[int, int]:
 def restore_purchases(path: Path, task_id: str, additional: int) -> None:
     if additional < 0:
         raise ValueError("必须填写已核对的新增订单次数")
-    with storage.connect(path) as conn, storage.transaction(conn):
+    with (
+        process_lock(path.parent, ".maintenance.lock", shared=True),
+        storage.connect(path) as conn,
+        storage.transaction(conn),
+    ):
+        storage.require_current_schema(conn)
         if not storage.get_settings(conn)["restore_gate"]:
             raise ValueError("当前没有需要核对的备份恢复")
         row = conn.execute(
@@ -122,7 +133,12 @@ def confirm_restore(path: Path, note: str) -> None:
     note = note.strip()
     if not note or len(note) > 1000:
         raise ValueError("需要记录已核对的采购订单、云端实例和预约情况")
-    with storage.connect(path) as conn, storage.transaction(conn):
+    with (
+        process_lock(path.parent, ".maintenance.lock", shared=True),
+        storage.connect(path) as conn,
+        storage.transaction(conn),
+    ):
+        storage.require_current_schema(conn)
         if not storage.get_settings(conn)["restore_gate"]:
             raise ValueError("当前没有需要核对的备份恢复")
         timestamp = storage.now()

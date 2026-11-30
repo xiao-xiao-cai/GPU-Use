@@ -141,7 +141,7 @@ def test_instance_detail_and_jupyter_override_are_authenticated_and_project_scop
         assert initial.json() == {
             "data": {"id": "same", "project_id": "proj-a", "software_links": [
                 {"name": " JupyterLab ", "url": automatic["url"]},
-            ]},
+            ], "cardless_profiles": []},
             "success_at": 42, "error": "等待下次同步", "last_sample_at": 200, "jupyter": automatic,
             "idle_snooze": {"paused": False, "until": None},
         }

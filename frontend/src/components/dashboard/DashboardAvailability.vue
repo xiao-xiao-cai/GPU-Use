@@ -3,7 +3,7 @@ import { computed, inject, nextTick, ref, watch } from 'vue'
 import { query, RequestError, type Settings } from '../../api/client'
 import { cardThresholds, readAvailability, type AvailabilityItem, type AvailabilitySource, type CardThreshold } from '../../api/dashboard'
 import { locationKey, specLabel, useLocationNames, zoneKey, type CatalogRow } from '../../catalog'
-import { timeLabel, useSnapshot } from '../../display'
+import { poolName, timeLabel, useSnapshot } from '../../display'
 import DashboardAvailabilityChart from './DashboardAvailabilityChart.vue'
 import DashboardReminder from './DashboardReminder.vue'
 import StockRemaining from '../StockRemaining.vue'
@@ -36,6 +36,7 @@ const remainingCardsHelp = '斜杠前是当前剩余卡数。斜杠后以同一�
 const offset = ref(0)
 const pageSize = 12
 const heading = ref<HTMLElement>()
+const poolChart = ref<'pool-line' | 'pool-heatmap'>('pool-line')
 let focusResult = false
 
 const locationChoices = computed(() => [...new Map([...catalog.value.data, ...locations.value].map(item => [zoneKey(item), item])).values()])
@@ -158,7 +159,7 @@ function stockTime(item: AvailabilityItem) {
 }
 
 function itemType(item: AvailabilityItem) {
-  return item.instance_type === 'spot' ? '抢占池' : '独占池'
+  return poolName(item.instance_type)
 }
 
 function specKey(item: Pick<CatalogRow, 'region' | 'zone' | 'gpu_model'> & { instance_type?: string | null }) {
@@ -179,19 +180,16 @@ function inventoryLink(item: AvailabilityItem) {
 <template>
   <div class="availability-layout">
     <section class="panel" aria-labelledby="dashboard-availability-heading">
-      <div class="section-heading">
-        <div>
-          <h2 id="dashboard-availability-heading">近七天库存</h2>
-          <p class="muted">
-            {{ isPool ? '显示目录里有此卡数规格的资源池。' : '按关注的 GPU、CPU 和内存组合查看探测结果。' }}
-          </p>
+      <div class="data-toolbar">
+        <h2 id="dashboard-availability-heading">近七天库存</h2>
+        <div class="data-toolbar-actions">
+          <a v-if="source === 'watch'" :href="inventoryLanding">管理规格关注</a>
+          <ElButton size="small" :loading="overviewLoading || detailLoading" :disabled="!canQuery" @click="refresh">刷新</ElButton>
         </div>
-        <ElButton size="small" :loading="overviewLoading || detailLoading" :disabled="!canQuery" @click="refresh">刷新</ElButton>
       </div>
-      <div class="availability-source" role="group" aria-label="库存数据来源">
+      <div class="availability-source section-actions" role="group" aria-label="库存数据来源">
         <ElButton v-for="item in sources" :key="item.id" :type="source === item.id ? 'primary' : 'default'" size="small"
           :aria-pressed="source === item.id" @click="emit('select', item.id)">{{ item.label }}</ElButton>
-        <a v-if="source === 'watch'" :href="inventoryLanding">管理规格关注</a>
       </div>
       <ElForm v-if="isPool" label-position="top" class="availability-filters" @submit.prevent="applyFilters">
         <ElFormItem label="GPU 型号" for="dashboard-filter-model">
@@ -212,8 +210,8 @@ function inventoryLink(item: AvailabilityItem) {
         </ElFormItem>
         <ElFormItem label="资源池" for="dashboard-filter-type">
           <ElSelect id="dashboard-filter-type" v-model="filters.instance_type" aria-label="资源池" placeholder="全部" clearable value-on-clear="">
-            <ElOption label="独占池" value="uhost" />
-            <ElOption label="抢占池" value="spot" />
+            <ElOption :label="poolName('uhost')" value="uhost" />
+            <ElOption :label="poolName('spot')" value="spot" />
           </ElSelect>
         </ElFormItem>
         <ElFormItem label="所需卡数" for="dashboard-filter-card-threshold">
@@ -320,13 +318,12 @@ function inventoryLink(item: AvailabilityItem) {
       </section>
 
       <section class="panel" aria-labelledby="dashboard-stock-recommendations">
-        <h2 id="dashboard-stock-recommendations">时段建议</h2>
+        <h2 id="dashboard-stock-recommendations">时段建议（北京时间）</h2>
         <p v-if="detail.recommendation_status === 'insufficient'" class="muted">
           样本不足。一个小时至少要有 3 天的记录，每天至少 8 个已知样本。
         </p>
         <p v-else-if="detail.recommendation_status === 'stable'" class="muted">各小时的样本表现接近，暂无明显时段差异。</p>
         <template v-else>
-          <p class="muted">按北京时间比较七天内同一小时的规格可租率。</p>
           <div class="recommendations">
             <article>
               <h3>较易租到</h3>
@@ -353,16 +350,15 @@ function inventoryLink(item: AvailabilityItem) {
       </section>
 
       <section class="panel" aria-labelledby="dashboard-stock-trend">
-        <h2 id="dashboard-stock-trend">{{ isPool ? '逐小时余量' : stockRateName + '热力图' }}</h2>
-        <p class="muted">{{ isPool ? '折线显示每小时卡数中位数，缺少数据的时段留空。' : '过去 168 小时。灰色表示缺少已知样本，空白表示时段在统计范围之外。' }}</p>
-        <DashboardAvailabilityChart :key="detail.item.key" :hours="detail.hours"
-          :mode="isPool ? 'pool-line' : 'watch-heatmap'" />
-      </section>
-
-      <section v-if="isPool" class="panel" aria-labelledby="dashboard-stock-heatmap">
-        <h2 id="dashboard-stock-heatmap">余量热力图</h2>
-        <p class="muted">按北京时间查看每天各小时的余量中位数。灰色表示缺少样本，空白表示超出统计范围。</p>
-        <DashboardAvailabilityChart :key="detail.item.key" :hours="detail.hours" mode="pool-heatmap" />
+        <div class="data-toolbar">
+          <h2 id="dashboard-stock-trend">{{ isPool ? '逐小时余量中位数' : stockRateName + '热力图' }}</h2>
+          <ElRadioGroup v-if="isPool" v-model="poolChart" size="small" aria-label="库存趋势图类型">
+            <ElRadioButton value="pool-line">折线</ElRadioButton>
+            <ElRadioButton value="pool-heatmap">热力图</ElRadioButton>
+          </ElRadioGroup>
+        </div>
+        <DashboardAvailabilityChart :key="detail.item.key + ':' + poolChart" :hours="detail.hours"
+          :mode="isPool ? poolChart : 'watch-heatmap'" />
       </section>
 
       <DashboardReminder v-if="detail.reminder && detail.item.watch_id && detail.item.binding_status === 'bound'"
@@ -377,7 +373,6 @@ function inventoryLink(item: AvailabilityItem) {
 .availability-layout { display: grid; gap: 12px; min-width: 0; }
 .availability-source, .filter-actions, .stock-page-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .availability-source .el-button + .el-button, .filter-actions .el-button + .el-button { margin: 0; }
-.availability-source a { margin-inline-start: auto; }
 .availability-filters { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)) auto; align-items: end; gap: .6rem; }
 .availability-filters .el-form-item { margin: 0; min-width: 0; }
 .filter-actions { margin-bottom: 0; }

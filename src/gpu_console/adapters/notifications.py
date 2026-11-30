@@ -63,25 +63,17 @@ class Channels:
     def __init__(self, directory: Path, *, console_origin: str | None = None):
         self.directory = directory
         self.console_origin = console_origin
-        legacy = read_values(directory, "feishu_webhook_url", "feishu_sign_secret")
-        keyword, = read_values(directory, "feishu_keyword") or ("",)
-        self.legacy_feishu = FeishuSettings(*legacy, keyword=keyword) if legacy else None
         self.email = read_values(directory, "aliyun_access_key_id", "aliyun_access_key_secret", "aliyun_mail_sender")
         self._app_token: tuple[tuple[str, str], str, float] | None = None
 
-    def configured(self, channel: str, *, legacy_only: bool = False) -> bool:
+    def configured(self, channel: str) -> bool:
         if channel != "feishu":
             return channel == "email" and bool(self.email)
         try:
-            config = self.legacy_feishu if legacy_only else self._feishu_settings()
+            config = read_feishu_settings(self.directory)
         except FeishuSettingsUnavailable:
             return False
-        return isinstance(config, FeishuAppSettings) or (
-            config is not None and valid_webhook_url(config.webhook_url)
-        )
-
-    def _feishu_settings(self) -> FeishuAppSettings | FeishuSettings | None:
-        return read_feishu_settings(self.directory) or self.legacy_feishu
+        return config is not None
 
     def send(self, channel: str, payload: dict, *, event_id: str | None = None) -> None:
         classified = channel == "feishu" and bool(payload.get("policy_event"))
@@ -111,7 +103,7 @@ class Channels:
         ) if part)[:4000]
         if channel == "feishu":
             try:
-                config = self._feishu_settings()
+                config = read_feishu_settings(self.directory)
             except FeishuSettingsUnavailable as error:
                 raise DeliveryError(str(error), retryable=False) from None
             if config is None:

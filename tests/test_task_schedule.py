@@ -156,26 +156,18 @@ def test_restoring_recurring_shutdown_skips_the_future_run_that_was_already_queu
     assert [run["state"] for run in store.list_runs("p1", task["id"])] == ["canceled"]
 
 
-def test_migration_preserves_legacy_runs_ownership_and_purchase_evidence(store):
+def test_purging_task_keeps_runs_ownership_and_purchase_evidence(store):
     task = store.create_task(task_body())
-    parent = store.trigger_task(task["id"], "before-upgrade")
+    parent = store.trigger_task(task["id"], "initial-run")
     with storage.connect(store.path) as conn, storage.transaction(conn):
         linked = insert_run(conn, {
-            "project_id": "p1", "name": "旧关机预约", "kind": "shutdown",
+            "project_id": "p1", "name": "关机预约", "kind": "shutdown",
             "config": {"parent_run_id": parent["id"], "shutdown_at": NOW + 1200},
-        }, NOW + 1200, NOW, request_id="legacy-linked", state="succeeded")
+        }, NOW + 1200, NOW, request_id="linked", state="succeeded", source_task_id=task["id"])
         conn.execute("UPDATE task_runs SET state='succeeded' WHERE id=?", (parent["id"],))
         conn.execute(
             "INSERT INTO shutdown_owners VALUES ('p1','i1',?,NULL,'r1','z1',?)", (linked["id"], NOW + 1200),
         )
-        conn.execute("DROP INDEX task_runs_source")
-        conn.execute("ALTER TABLE task_runs DROP COLUMN source_task_id")
-        conn.execute("ALTER TABLE task_runs DROP COLUMN cancel_shutdown_on_confirmation")
-        conn.execute("DROP INDEX tasks_trash_due")
-        conn.execute("ALTER TABLE tasks DROP COLUMN deleted_at")
-        conn.execute("ALTER TABLE tasks DROP COLUMN status_before_delete")
-        conn.execute("DROP TABLE recovery_purchases")
-        conn.execute("CREATE TABLE recovery_purchases(task_id TEXT PRIMARY KEY REFERENCES tasks(id), adjustment INTEGER NOT NULL)")
         conn.execute("INSERT INTO recovery_purchases VALUES (?,1)", (task["id"],))
     storage.initialize(store.path)
     storage.initialize(store.path)

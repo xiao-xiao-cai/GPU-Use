@@ -65,11 +65,8 @@ def read_feishu_settings(secrets_dir: Path) -> FeishuSettings | FeishuAppSetting
         fields = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(fields, dict):
             raise ValueError
-        mode = fields.pop("mode", "webhook")
-        if mode == "app":
-            return FeishuAppSettings(**fields)
-        if mode != "webhook":
-            raise ValueError
+        if fields.get("mode") == "app":
+            return FeishuAppSettings(**{key: value for key, value in fields.items() if key != "mode"})
         config = FeishuSettings(**fields)
         if (
             not valid_webhook_url(config.webhook_url)
@@ -86,7 +83,9 @@ def read_feishu_settings(secrets_dir: Path) -> FeishuSettings | FeishuAppSetting
 
 def save_feishu_settings(secrets_dir: Path, changes: dict[str, str | None]) -> None:
     fields = changes.copy()
-    mode = fields.pop("mode", "webhook")
+    mode = fields.pop("mode", None)
+    if mode not in {"app", "webhook"}:
+        raise ValueError("请选择飞书机器人类型")
     directory = secrets_dir / SETTINGS_DIRECTORY
     with process_lock(directory, ".settings.lock", blocking=True):
         try:

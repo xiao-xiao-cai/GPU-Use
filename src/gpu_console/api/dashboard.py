@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from gpu_console import storage
 from gpu_console.api.auth import require_session
-from gpu_console.api.resources import Channel, Db, Id, feishu_status
+from gpu_console.api.resources import Channel, Db, Id, configured_feishu
 from gpu_console.application import availability, rental_plan
 from gpu_console.domain.billing import Basis, Category
 from gpu_console.storage import billing, catalog, dashboard_cost, dashboard_usage
@@ -19,7 +19,7 @@ Filter = Annotated[str, Field(min_length=1, max_length=100)]
 class AvailabilityQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    source: Literal["catalog", "watch", "pool"] = "pool"
+    source: availability.TrendSource = "pool"
     project_id: Id | None = None
     key: Annotated[str, Field(min_length=1, max_length=512)] | None = None
     gpu_model: Filter | None = None
@@ -91,13 +91,6 @@ def bill_orders(
         return billing.orders(conn, project_id, range, basis, storage.now(), instance_id, category, limit, offset)
 
 
-@router.put("/costs/rates/{instance_id}")
-def save_rate(instance_id: Id, project_id: Id, body: dashboard_cost.ManualRate, conn: Db) -> dict:
-    if not catalog.project_known(conn, project_id):
-        raise HTTPException(404, "当前项目不存在，请先同步项目列表")
-    raise HTTPException(410, "历史成本已切换到平台账单")
-
-
 @router.post("/rental-plan")
 def plan_rental(project_id: Id, body: rental_plan.RentalRequest, conn: Db) -> dict:
     if not catalog.project_known(conn, project_id):
@@ -117,7 +110,7 @@ def update_reminder(watch_id: Id, project_id: Id, body: RentalReminder, request:
         if body.mode != "off":
             if not channels:
                 raise HTTPException(422, "请为租卡时段提醒选择至少一个渠道")
-            if "feishu" in channels and not feishu_status(request, conn)[1]:
+            if "feishu" in channels and not configured_feishu(request.app.state.config)[1]:
                 raise HTTPException(409, "请先配置飞书通知渠道")
             if "email" in channels:
                 status = conn.execute("SELECT error FROM system_status WHERE component='channel_email'").fetchone()

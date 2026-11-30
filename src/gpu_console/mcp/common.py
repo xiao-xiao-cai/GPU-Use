@@ -6,12 +6,19 @@ import re
 import secrets
 from collections.abc import Callable, Sequence
 from sqlite3 import Connection
+from typing import Annotated
+
+from pydantic import Field
 
 from gpu_console import storage
 from gpu_console.config import Config
 from gpu_console.mcp import auth
 
 REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,100}")
+RequestId = Annotated[str, Field(
+    min_length=1, max_length=100, pattern=f"^{REQUEST_ID.pattern}$",
+    description="同一次提交重试时使用相同标识和参数。新的操作使用新的标识。",
+)]
 
 
 def initialize(conn: Connection) -> None:

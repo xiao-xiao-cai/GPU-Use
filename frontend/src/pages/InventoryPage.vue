@@ -1,18 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, onScopeDispose, reactive, ref, shallowRef, watch } from 'vue'
-import { query, request, type InstanceStorageSelection, type Spec, type TaskConfig, type Template, type Watch, type WatchSpec } from '../api/client'
+import { query, request, type ComputeSpec, type InstanceStorageSelection, type TaskConfig, type Template, type Watch } from '../api/client'
 import { cardThresholds } from '../api/dashboard'
 import { queueCollection, type CollectionRequest } from '../api/refresh'
 import { groupInventory, type InventoryEntry, type InventoryGroup } from '../api/inventoryOverview'
-import { errorMessage, timeLabel, useSnapshot } from '../display'
+import { errorMessage, poolName, timeLabel, useSnapshot } from '../display'
 import SpecFields from '../components/SpecFields.vue'
 import InstanceStorageFields from '../components/InstanceStorageFields.vue'
 import InventoryPriceDialog from '../components/InventoryPriceDialog.vue'
 import InventoryEntryList from '../components/InventoryEntryList.vue'
 import StockRemaining from '../components/StockRemaining.vue'
-import { inventoryPriceSources, inventoryRangeLabel } from '../components/inventoryPriceFormat'
+import { inventoryPriceSources } from '../components/inventoryPriceFormat'
 import { moneyLabel } from '../components/dashboard/format'
-import { comboKey, specLabel, useLocationNames, zoneKey, type CatalogRow, type CatalogSpec, type PoolStockState } from '../catalog'
+import { specLabel, useLocationNames, zoneKey, type CatalogRow, type CatalogSpec, type PoolStockState } from '../catalog'
 
 interface StockSample {
   sampled_at: number
@@ -39,13 +39,12 @@ interface CatalogFilter {
 }
 
 const props = defineProps<{
-  projectId: string; watchId?: string; watchSpec?: string; showWatches?: boolean
+  projectId: string; watchId?: string; catalogSpecId?: string; showWatches?: boolean
   catalogFilter?: CatalogFilter; detailKey?: string; spotLink?: boolean
 }>()
 const { zoneName, regionName } = useLocationNames()
 const { state: catalog, loading: loadingCatalog, fault: catalogError, refresh: refreshCatalog } =
   useSnapshot<CatalogRow>(computed(() => '/catalog' + query({ project_id: props.projectId || undefined })), 30_000)
-const initialCatalog = catalog.value
 const { state: stocks, loading: loadingStock, fault: stockError, refresh: refreshStock } =
   useSnapshot<Stock>(computed(() => props.projectId ? '/stock' + query({ project_id: props.projectId }) : null), 30_000)
 const showSpot = ref(Boolean(props.spotLink || props.catalogFilter?.instanceType === 'spot'))
@@ -191,12 +190,12 @@ function showCatalog(preset: CatalogFilter) {
   Object.assign(filters, emptyFilters(), preset)
 }
 
-watch([() => props.catalogFilter, () => props.watchId, () => props.watchSpec, () => props.showWatches, () => props.detailKey],
-  ([preset, id, spec, watchTab, detail], previous) => {
-  if (previous?.length && (detail || previous[4])) return
-  if (id || spec || watchTab) tab.value = 'watch'
-  else if (preset) showCatalog(preset)
-  else tab.value = 'pool'
+watch([() => props.catalogFilter, () => props.watchId, () => props.catalogSpecId, () => props.showWatches, () => props.detailKey],
+  ([preset, id, specId, watchTab, detail], previous) => {
+    if (id || specId || watchTab) tab.value = 'watch'
+    else if (previous?.length && (detail || previous[4])) return
+    else if (preset) showCatalog(preset)
+    else tab.value = 'pool'
 }, { immediate: true })
 
 const stockLoaded = ref(false)
@@ -211,7 +210,7 @@ const editorOpen = ref(false)
 const editorError = ref('')
 const editing = ref<'watch' | 'template'>('watch')
 const name = ref('')
-const spec = ref<Spec>(blankSpec())
+const spec = ref<ComputeSpec>(blankSpec())
 const submitting = ref(false)
 const specFields = ref<InstanceType<typeof SpecFields>>()
 const storageFields = ref<InstanceType<typeof InstanceStorageFields>>()
@@ -222,6 +221,7 @@ const deleteError = ref('')
 const deletePending = ref(false)
 let deletedWatch = false
 let projectRequests = new AbortController()
+let watchEditorLink: { specId: string; watchId?: string } | undefined
 const linkedWatch = computed(() => stocks.value.data.find(item => item.id === props.watchId))
 const visibleStocks = computed(() => props.watchId ? (linkedWatch.value ? [linkedWatch.value] : []) : stocks.value.data)
 const allWatchesLink = computed(() => '#inventory' + query({ project: props.projectId || undefined, tab: 'watch' }))
@@ -229,6 +229,7 @@ const allWatchesLink = computed(() => '#inventory' + query({ project: props.proj
 watch(() => props.projectId, () => {
   projectRequests.abort()
   projectRequests = new AbortController()
+  watchEditorLink = undefined
   stockLoaded.value = false
   editorOpen.value = false
   priceOpen.value = false
@@ -249,23 +250,24 @@ function catalogKey(row: Pick<CatalogRow, 'region' | 'zone' | 'gpu_model' | 'ins
 const watchCandidates = computed(() => [...new Map(catalog.value.data.flatMap(row =>
   (row.specs ?? []).flatMap(candidate => candidate.catalog_spec_id ? [{
     row, candidate, id: candidate.catalog_spec_id,
-    label: [row.gpu_model, zoneName(row, row.zone_name), row.instance_type === 'spot' ? '抢占池' : '独占池',
+    label: [row.gpu_model, zoneName(row, row.zone_name), poolName(row.instance_type),
       specLabel(candidate)].join(' · '),
   }] : [])).map(item => [item.id, item])).values()])
 const pickedWatch = ref('')
 const rebindingWatch = ref<Stock>()
 const watchChoice = computed(() => watchCandidates.value.find(item => item.id === pickedWatch.value))
 
-function blankSpec(): Spec {
+function blankSpec(): ComputeSpec {
   return {
     region: filters.region, zone: filters.zone, gpu_model: filters.gpuModel,
     gpu: filters.gpuCount || 1, cpu: filters.cpuCount || 0, memory_gb: filters.memoryGb || 0,
-    image_id: '', disks: [], charge_type: filters.instanceType === 'spot' ? 'Spot' : 'Postpay',
+    image_id: '', charge_type: filters.instanceType === 'spot' ? 'Spot' : 'Postpay',
   }
 }
 
 function openEditor(mode: 'watch' | 'template', row?: CatalogRow, candidate?: CatalogSpec, original?: Stock) {
   if (!props.projectId) return
+  watchEditorLink = undefined
   editorError.value = ''
   notice.value = ''
   editing.value = mode
@@ -285,39 +287,25 @@ function openEditor(mode: 'watch' | 'template', row?: CatalogRow, candidate?: Ca
   editorOpen.value = true
 }
 
-function specificationFromLink(value: string): WatchSpec | undefined {
-  if (value.length > 4096) return
-  try {
-    const input = JSON.parse(value)
-    if (!input || typeof input !== 'object' || !['Postpay', 'Day', 'Month', 'Spot'].includes(input.charge_type)) return
-    const fields = ['region', 'zone', 'gpu_model'] as const
-    if (!fields.every(field => typeof input[field] === 'string' && input[field].trim())) return
-    if (![input.gpu, input.cpu, input.memory_gb].every(count => Number.isSafeInteger(count) && count > 0)) return
-    return input
-  } catch {
-    return undefined
-  }
-}
-
 let handledWatchLink = ''
-watch(() => [props.projectId, props.watchId, props.watchSpec, watchCandidates.value] as const,
-  ([projectId, watchId, link, options]) => {
-    if (!projectId || watchId || !link) {
+watch(() => [props.projectId, props.watchId, props.catalogSpecId, watchCandidates.value, loadingCatalog.value, catalog.value.success_at] as const,
+  ([projectId, watchId, specId, options, loading, syncedAt]) => {
+    if (!projectId || watchId || !specId) {
       handledWatchLink = ''
       routeError.value = ''
       return
     }
-    if (catalog.value === initialCatalog) return
-    const requestKey = projectId + ':' + link
+    const requestKey = projectId + ':' + specId
     if (handledWatchLink === requestKey) return
-    handledWatchLink = requestKey
-    const legacy = specificationFromLink(link)
-    const match = legacy && options.find(({ row, candidate }) =>
-      row.region === legacy.region && row.zone === legacy.zone && row.gpu_model === legacy.gpu_model
-      && (row.instance_type ?? 'uhost') === (legacy.charge_type === 'Spot' ? 'spot' : 'uhost')
-      && comboKey(candidate) === comboKey(legacy))
-    if (match) openEditor('watch', match.row, match.candidate)
-    else routeError.value = '在当前平台目录中找不到链接中的规格，请重新选择。'
+    const match = options.find(item => item.id === specId)
+    if (match) {
+      handledWatchLink = requestKey
+      routeError.value = ''
+      openEditor('watch', match.row, match.candidate)
+      watchEditorLink = { specId }
+    } else if (!loading && syncedAt) {
+      routeError.value = '目录中找不到此规格，请重新选择。'
+    }
   }, { immediate: true })
 
 async function saveSpec() {
@@ -347,6 +335,7 @@ async function saveSpec() {
       if (!signal.aborted) {
         const duplicate = original ? saved.id !== original.id : saved.created === false
         notice.value = duplicate ? '该项目已关注此规格。' : '关注项已保存。'
+        if (watchEditorLink) watchEditorLink.watchId = saved.id
         void refreshStock()
       }
     } else {
@@ -365,6 +354,14 @@ async function saveSpec() {
   } finally {
     if (!signal.aborted) submitting.value = false
   }
+}
+
+function afterEditorDialog() {
+  const link = watchEditorLink
+  watchEditorLink = undefined
+  if (!link || props.catalogSpecId !== link.specId) return
+  location.replace('#inventory' + query({ project: props.projectId, tab: 'watch', watch: link.watchId }))
+  stockHeading.value?.focus({ preventScroll: true })
 }
 
 async function refreshAll(stockOnly = false, watchId?: string) {
@@ -450,27 +447,25 @@ function stockTag(available: boolean | null) {
 </script>
 
 <template>
-  <div class="page-heading">
-    <h1>GPU 库存</h1>
-    <ElButton :loading="refreshing" @click="refreshAll()">同步库存</ElButton>
-  </div>
+  <nav v-if="detailKey" aria-label="库存导航"><a :href="inventoryHref()">返回库存列表</a></nav>
+  <header class="page-heading">
+    <h1 ref="heading" tabindex="-1">{{ detailKey
+      ? (detailGroup ? detailGroup.gpu_model + ' · ' + zoneName(detailGroup, detailGroup.zone_name) : '库存详情')
+      : 'GPU 库存' }}</h1>
+    <div class="page-actions">
+      <ElButton v-if="!detailKey && tab === 'watch' && !watchId" type="primary" :disabled="!projectId" @click="openEditor('watch')">添加关注</ElButton>
+      <ElButton :loading="refreshing" @click="refreshAll()">同步库存</ElButton>
+    </div>
+  </header>
   <ElAlert v-if="notice" :title="notice" type="success" :closable="false" show-icon />
   <p v-if="collectionFeedback" role="status">{{ collectionFeedback }}</p>
   <ElAlert v-if="refreshError" title="库存同步失败" :description="refreshError" type="error" show-icon :closable="false" />
   <ElAlert v-if="routeError" :title="routeError" type="warning" show-icon :closable="false" />
 
   <section v-show="!detailKey" class="panel inventory-panel" aria-label="库存清单">
-    <ElCheckbox v-model="showSpot" label="显示抢占式" />
-    <ElTabs v-model="tab">
+    <ElTabs v-model="tab" aria-label="库存视图">
       <ElTabPane label="平台余量" name="pool" lazy>
         <div class="inventory-section">
-          <div class="section-heading">
-            <div>
-              <h2>各可用区剩余 GPU</h2>
-              <p class="muted">平台约每 5 分钟更新余量。租卡前可核对完整规格。</p>
-            </div>
-            <ElButton v-if="hasPoolFilters" text type="primary" @click="Object.assign(poolFilters, emptyLocationFilters())">清除筛选</ElButton>
-          </div>
           <ElAlert v-if="poolError" title="部分或全部平台余量读取失败" type="warning" show-icon :closable="false">
             <p>{{ poolError }}</p>
             <ElButton text type="primary" :loading="loadingPools" @click="refreshPools">重新读取</ElButton>
@@ -492,6 +487,10 @@ function stockTag(available: boolean | null) {
               </ElSelect>
             </ElFormItem>
           </ElForm>
+          <div class="data-toolbar">
+            <ElCheckbox v-model="showSpot" label="显示抢占池" />
+            <ElButton v-if="hasPoolFilters" text type="primary" @click="Object.assign(poolFilters, emptyLocationFilters())">清除筛选</ElButton>
+          </div>
           <ElSkeleton v-if="loadingPools && !poolGroups.length && !poolError" animated :rows="3" />
           <InventoryEntryList v-else-if="visiblePools.length" :rows="visiblePools.slice(0, poolLimit)"
             list-id="inventory-pool" :project-id="projectId" :href="row => inventoryHref(row.key)"
@@ -506,13 +505,9 @@ function stockTag(available: boolean | null) {
 
       <ElTabPane label="规格关注" name="watch">
         <div class="inventory-section">
-          <div class="section-heading">
-            <div>
-              <h2 ref="stockHeading" tabindex="-1">规格关注</h2>
-              <p v-if="linkedWatch?.capacity_checked_at" class="muted">规格探测 {{ timeLabel(linkedWatch.capacity_checked_at) }}</p>
-            </div>
-            <ElButton v-if="!watchId" type="primary" :disabled="!projectId" @click="openEditor('watch')">添加关注</ElButton>
-            <a v-else :href="allWatchesLink">查看全部关注</a>
+          <div ref="stockHeading" class="data-toolbar" tabindex="-1" role="group" aria-label="关注规格操作">
+            <a v-if="watchId" :href="allWatchesLink">查看全部关注</a>
+            <ElButton v-else-if="projectId && visibleStocks.length" :loading="refreshing" @click="refreshAll(true)">探测关注规格</ElButton>
           </div>
           <ElAlert v-if="stockError" title="关注规格读取失败"
             type="warning" show-icon :closable="false">
@@ -540,14 +535,16 @@ function stockTag(available: boolean | null) {
                     </ElTableColumn>
                   </ElTable>
                   <p v-else class="muted">暂无规格探测历史。</p>
-                  <ElButton v-if="row.binding_status === 'bound'" :loading="refreshing" @click="refreshAll(true, row.id)">探测此规格</ElButton>
-                  <ElButton v-else @click="openEditor('watch', undefined, undefined, row)">重新绑定</ElButton>
-                  <ElButton v-if="row.binding_status === 'bound'"
-                    @click="openPrice(catalogByPool.get(catalogKey({ ...row.spec, instance_type: row.spec.charge_type === 'Spot' ? 'spot' : 'uhost' })),
-                      row.catalog_spec_id)">查看价格</ElButton>
-                  <a v-if="row.binding_status === 'duplicate' && row.primary_watch_id"
-                    :href="'#inventory' + query({ project: projectId, watch: row.primary_watch_id })">查看已关注规格</a>
-                  <ElButton type="danger" plain @click="confirmDelete(row)">取消关注</ElButton>
+                  <div class="section-actions">
+                    <ElButton v-if="row.binding_status === 'bound'" :loading="refreshing" @click="refreshAll(true, row.id)">探测此规格</ElButton>
+                    <ElButton v-else @click="openEditor('watch', undefined, undefined, row)">重新绑定</ElButton>
+                    <ElButton v-if="row.binding_status === 'bound'"
+                      @click="openPrice(catalogByPool.get(catalogKey({ ...row.spec, instance_type: row.spec.charge_type === 'Spot' ? 'spot' : 'uhost' })),
+                        row.catalog_spec_id)">查看价格</ElButton>
+                    <a v-if="row.binding_status === 'duplicate' && row.primary_watch_id"
+                      :href="'#inventory' + query({ project: projectId, watch: row.primary_watch_id })">查看已关注规格</a>
+                    <ElButton type="danger" plain @click="confirmDelete(row)">取消关注</ElButton>
+                  </div>
                 </div>
               </template>
             </ElTableColumn>
@@ -556,7 +553,7 @@ function stockTag(available: boolean | null) {
               <template #default="{ row }">
                 <strong>{{ row.name }}</strong>
                 <small class="muted">{{ row.spec.gpu_model }} × {{ row.spec.gpu }} · {{ row.spec.cpu }} vCPU · {{ row.spec.memory_gb }} GB</small>
-                <small class="muted">{{ zoneName(row.spec) }} · {{ row.spec.charge_type === 'Spot' ? '抢占池' : '独占池' }}</small>
+                <small class="muted">{{ zoneName(row.spec) }} · {{ poolName(row.spec.charge_type === 'Spot' ? 'spot' : 'uhost') }}</small>
               </template>
             </ElTableColumn>
             <!-- @vue-generic {Stock} -->
@@ -590,14 +587,6 @@ function stockTag(available: boolean | null) {
 
       <ElTabPane label="机型目录" name="catalog" lazy>
         <div class="inventory-section">
-          <div class="section-heading">
-            <div>
-              <h2>机型目录</h2>
-              <p class="muted">最近成功 {{ timeLabel(catalog.success_at) }}</p>
-            </div>
-            <ElButton v-if="hasFilters" text type="primary" @click="Object.assign(filters, emptyFilters())">清除筛选</ElButton>
-          </div>
-          <p v-if="!projectId" class="muted">选择项目后可关注规格或保存模板。</p>
           <ElAlert v-if="poolError" :title="poolError" type="warning" show-icon :closable="false" />
           <ElAlert v-if="catalogError" :title="catalog.data.length ? '目录刷新失败，显示上次成功的数据' : '机型目录读取失败'"
             type="warning" show-icon :closable="false">
@@ -634,16 +623,21 @@ function stockTag(available: boolean | null) {
                   <ElFormItem label="内存（GB）">
                     <ElInputNumber v-model="filters.memoryGb" :min="1" :precision="0" :controls="false" placeholder="任意容量" />
                   </ElFormItem>
-                  <ElFormItem label="实例类型">
-                    <ElSelect v-model="filters.instanceType" clearable value-on-clear="" placeholder="全部类型">
-                      <ElOption label="普通" value="uhost" />
-                      <ElOption v-if="showSpot" label="抢占式" value="spot" />
+                  <ElFormItem label="资源池">
+                    <ElSelect v-model="filters.instanceType" clearable value-on-clear="" placeholder="全部资源池">
+                      <ElOption :label="poolName('uhost')" value="uhost" />
+                      <ElOption v-if="showSpot" :label="poolName('spot')" value="spot" />
                     </ElSelect>
                   </ElFormItem>
                 </div>
               </ElCollapseItem>
             </ElCollapse>
           </ElForm>
+          <div class="data-toolbar">
+            <ElCheckbox v-model="showSpot" label="显示抢占池" />
+            <small v-if="catalog.success_at" class="status-line">目录同步 {{ timeLabel(catalog.success_at) }}</small>
+            <ElButton v-if="hasFilters" text type="primary" @click="Object.assign(filters, emptyFilters())">清除筛选</ElButton>
+          </div>
           <ElSkeleton v-if="(loadingCatalog || loadingPools) && !catalogGroups.length && !catalogError && !poolError" animated :rows="3" />
           <InventoryEntryList v-else-if="catalogGroups.length" :rows="catalogGroups.slice(0, catalogLimit)"
             list-id="inventory-catalog" :project-id="projectId" :href="row => inventoryHref(row.key)"
@@ -659,38 +653,30 @@ function stockTag(available: boolean | null) {
   </section>
 
   <section v-if="detailKey" class="panel inventory-detail" aria-label="库存详情">
-    <a :href="inventoryHref()">返回库存列表</a>
-    <h2 ref="heading" tabindex="-1">
-      {{ detailGroup ? detailGroup.gpu_model + ' · ' + zoneName(detailGroup, detailGroup.zone_name) : '库存详情' }}
-    </h2>
     <ElAlert v-if="poolError" :title="poolError" type="warning" :closable="false" show-icon />
     <ElSkeleton v-if="loadingPools && !detailGroup" animated :rows="3" />
     <ElEmpty v-else-if="!detailGroup && !poolError" description="当前目录中找不到该机型与可用区。" />
     <template v-if="detailGroup">
-      <p v-if="detailGroup.graphics_memory_gb !== null" class="muted">单卡显存 {{ detailGroup.graphics_memory_gb }} GB</p>
+      <div class="data-toolbar status-line">
+        <span v-if="detailGroup.graphics_memory_gb !== null">单卡显存 {{ detailGroup.graphics_memory_gb }} GB</span>
+        <span>{{ projectId ? '算力价格不含磁盘和镜像费用。' : '选择项目后可询价、关注或保存模板。' }}</span>
+      </div>
       <section v-for="entry in detailGroup.pools" :key="entry.pool" class="detail-pool">
         <div class="section-heading">
           <div>
-            <h3>{{ entry.pool === 'spot' ? '抢占池' : '普通池' }}</h3>
+            <h2>{{ poolName(entry.pool) }}</h2>
             <StockRemaining :count="entry.state === 'known' ? entry.remaining_cards : null"
               :reference="entry.reference" :fallback="poolLabel(entry)" />
             <p v-if="entry.provider_updated_at" class="muted">库存更新 {{ poolTimeLabel(entry) }}</p>
           </div>
           <a v-if="trendLinks[entry.pool]" :href="trendLinks[entry.pool]">查看库存趋势</a>
         </div>
-        <p v-if="entry.specs.length">
-          <strong>{{ entry.specs.length }} 种规格</strong> · {{ inventoryRangeLabel(entry.hourly_range, projectId) }}
-          <small v-if="entry.hourly_range.source" class="muted">
-            · {{ inventoryPriceSources[entry.hourly_range.source] }}<template v-if="entry.hourly_range.stale"> · 含上次报价</template>
-          </small>
-        </p>
-        <p v-if="entry.specs.length" class="muted">价格为算力费，磁盘和镜像费用另计。</p>
         <ul v-if="entry.specs.length" class="detail-specs">
           <li v-for="candidate in entry.specs" :key="candidate.catalog_spec_id">
             <div>
               <strong>{{ specLabel(candidate) }}</strong>
-              <small class="muted" :title="candidate.capacity_error ?? undefined">{{ stockLabel(candidate.available ?? null) }}<template v-if="candidate.capacity_checked_at">
-                · 探测于 {{ timeLabel(candidate.capacity_checked_at) }}
+              <small class="muted" :title="candidate.capacity_error ?? undefined">规格{{ stockLabel(candidate.available ?? null) }}<template v-if="candidate.capacity_checked_at">
+                · {{ timeLabel(candidate.capacity_checked_at) }}
               </template></small>
             </div>
             <div>
@@ -702,11 +688,9 @@ function stockTag(available: boolean | null) {
               </small>
             </div>
             <div class="inventory-actions">
-              <ElButton size="small" :disabled="!projectId" @click="openPrice(entry, candidate.catalog_spec_id)">
-                {{ entry.pool === 'spot' ? '查看价格' : '查看各计费方式' }}
-              </ElButton>
-              <ElButton size="small" :disabled="!projectId" @click="openEditor('watch', entry, candidate)">关注规格</ElButton>
-              <ElButton size="small" :disabled="!projectId" @click="openEditor('template', entry, candidate)">存为模板</ElButton>
+              <ElButton size="small" :disabled="!projectId" @click="openPrice(entry, candidate.catalog_spec_id)">查看价格</ElButton>
+              <ElButton link type="primary" :disabled="!projectId" @click="openEditor('watch', entry, candidate)">关注规格</ElButton>
+              <ElButton link type="primary" :disabled="!projectId" @click="openEditor('template', entry, candidate)">存为模板</ElButton>
             </div>
           </li>
         </ul>
@@ -720,7 +704,7 @@ function stockTag(available: boolean | null) {
 
   <ElDialog v-model="editorOpen" :title="editing === 'watch' ? '添加规格关注' : '从规格创建模板'"
     width="min(44rem, calc(100% - 24px))" top="5vh" destroy-on-close append-to-body :close-on-click-modal="false"
-    :show-close="!submitting" :close-on-press-escape="!submitting">
+    :show-close="!submitting" :close-on-press-escape="!submitting" @closed="afterEditorDialog">
     <ElForm class="inventory-editor" label-position="top" :disabled="submitting" @submit.prevent="saveSpec">
       <ElFormItem label="名称" required>
         <ElInput v-model.trim="name" maxlength="120" required />
@@ -732,8 +716,7 @@ function stockTag(available: boolean | null) {
         <small v-if="watchChoice" class="muted">平台池余量 {{ poolLabel(watchChoice.candidate) }}</small>
       </ElFormItem>
       <fieldset v-else class="inventory-spec-fields" :disabled="submitting">
-        <SpecFields ref="specFields" v-model="spec" :project-id="projectId" :catalog="catalog.data" :catalog-error="catalogError"
-          allow-spot require-quantity managed-storage />
+        <SpecFields ref="specFields" v-model="spec" :project-id="projectId" :catalog="catalog.data" :catalog-error="catalogError" />
         <InstanceStorageFields ref="storageFields" v-model="templateStorage" :project-id="projectId"
           :location="spec" :gpu-model="spec.gpu_model" :charge-type="spec.charge_type" :image-id="spec.image_id" :disabled="submitting" />
       </fieldset>
@@ -794,7 +777,7 @@ function stockTag(available: boolean | null) {
 .inventory-detail { container: inventory-detail / inline-size; }
 .inventory-detail h2 { margin-bottom: 0; }
 .detail-pool { border-top: 1px solid var(--line); padding-top: 12px; }
-.detail-pool h3, .detail-pool .section-heading p { margin: 0; }
+.detail-pool h2, .detail-pool .section-heading p { margin: 0; }
 .detail-specs { list-style: none; padding: 0; margin: 0; }
 .detail-specs > li {
   display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; overflow-wrap: anywhere;

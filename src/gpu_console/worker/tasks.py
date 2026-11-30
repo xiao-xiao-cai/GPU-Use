@@ -8,9 +8,10 @@ from typing import Any
 from gpu_console import storage
 from gpu_console.adapters.compshare import CloudError, create_instance_name
 from gpu_console.application import automation_rules, feishu_notices, instance_release, instance_resize, watches
-from gpu_console.application.purchase_options import platform_candidates, verify_purchase_spec
+from gpu_console.application.purchase_options import platform_candidates, purchase_specs, verify_purchase_spec
 from gpu_console.application.task_config import (
-    SHUTDOWN_MINIMUM, SPEC_FIELDS, disk_key, includes_event, match_spec, run_window_expired, shutdown_registration_closed,
+    COMPUTE_FIELDS, SHUTDOWN_MINIMUM, SPEC_FIELDS, disk_key, includes_event, match_spec, run_window_expired,
+    shutdown_registration_closed,
 )
 from gpu_console.application.tasks import (
     INSTANCE_RECHECK_PHASES,
@@ -23,7 +24,7 @@ from gpu_console.application.tasks import (
     run_view,
     write_audit,
 )
-from gpu_console.storage import capacity, cardless, instance_history
+from gpu_console.storage import capacity, cardless, instance_history, refresh
 from gpu_console.worker import shared_storage, shutdown
 
 
@@ -224,10 +225,10 @@ class TaskRunner:
 
     def _emit(
         self, conn, run: dict, reason: str, result: dict, event: str, category: str = "shutdown_result", *,
-        policy_event: feishu_notices.FeishuEvent | None = None, legacy: bool = True,
+        policy_event: feishu_notices.FeishuEvent | None = None, include_task_channels: bool = True,
     ) -> None:
         snapshot = run["snapshot"]
-        channels = snapshot["channels"] if legacy and includes_event(snapshot, category) else []
+        channels = snapshot["channels"] if include_task_channels and includes_event(snapshot, category) else []
         if not channels and policy_event is None:
             return
         title = snapshot["name"]
@@ -246,28 +247,14 @@ class TaskRunner:
 
     def _stock(self, run: dict) -> None:
         config = run["snapshot"]["config"]
-        if config.get("stock_pool"):
-            self._stock_pool(run)
-            return
-        unknown = False
-        for spec in self._specs(run):
-            available = self.cloud.capacity(spec)
-            if available is True:
-                self._transition(run, "succeeded", "检测到目标规格可开", {
-                    "region": spec["region"], "zone": spec["zone"], "gpu_model": config["gpu_model"],
-                    "spec": spec, "checked_at": self.store.now(),
-                })
-                return
-            unknown = unknown or available is None
-        self._transition(run, "waiting", "部分目标规格库存未知" if unknown else "目标规格当前缺货")
-
-    def _stock_pool(self, run: dict) -> None:
+        compute = {field: config[field] for field in COMPUTE_FIELDS}
         now = self.store.now()
         unknown = False
         with storage.connect(self.store.path) as conn, storage.transaction(conn, immediate=False):
             combos, pools = watches.current_catalog(conn), watches.pool_rows(conn, now)
             profiles = capacity.profiles(conn, run["project_id"], combos)
-            for spec in self._specs(run):
+            for zone in config["zones"]:
+                spec = compute | zone
                 key = watches.catalog_spec_id(spec)
                 if key not in combos:
                     unknown = True
@@ -298,22 +285,6 @@ class TaskRunner:
         else:
             instances = self.cloud.instances(run["project_id"])
             self._transition(run, "succeeded", f"已核对 {len(instances)} 台实例", {"instance_count": len(instances)})
-
-    def _specs(self, run: dict):
-        config = run["snapshot"]["config"]
-        fields = (*SPEC_FIELDS, "disks", "quantity", "shared_storage", "cpu_auto", "cpu_locked")
-        spec = {key: config[key] for key in fields if key in config}
-        pinned = shared_storage.pinned_storage_scope(run)
-        for zone in config["zones"]:
-            if pinned is not None and pinned != (zone["region"], zone["zone"]):
-                continue
-            resolved = {
-                "region": zone["region"], "zone": zone["zone"], "project_id": run["project_id"],
-                "disks": zone.get("resolved_disks", spec.get("disks", [])),
-            }
-            if "shared_storage" in zone:
-                resolved["shared_storage"] = zone["shared_storage"]
-            yield spec | resolved
 
     def _target(self, run: dict, target: dict | None = None) -> dict | None:
         target = target or run["snapshot"]["config"]
@@ -597,23 +568,23 @@ class TaskRunner:
         quoted_purchase = "instance_quote_id" in run["snapshot"]
         single_purchase = _single_purchase(run)
         unavailable = "failed" if single_purchase else "waiting"
-        specs = list(self._specs(run))
+        pinned = shared_storage.pinned_storage_scope(run)
+        specs = [spec | {"project_id": run["project_id"]} for spec in purchase_specs(config)
+                 if pinned is None or pinned == (spec["region"], spec["zone"])]
         if config["skip_if_match"] and specs and self._find_existing(run, specs):
             return
         unknown = False
         checked = False
         invalid_reason = None
         quote_issue = None
-        if config.get("cpu_auto"):
-            candidates = []
-            with storage.connect(self.store.path) as conn:
-                for spec in specs:
-                    try:
-                        candidates.extend(platform_candidates(conn, spec))
-                    except ValueError as error:
-                        invalid_reason = str(error)
-            specs = candidates
-        for spec in specs:
+        candidates = []
+        with storage.connect(self.store.path) as conn:
+            for spec in specs:
+                try:
+                    candidates.extend(platform_candidates(conn, spec))
+                except ValueError as error:
+                    invalid_reason = str(error)
+        for spec in candidates:
             try:
                 with storage.connect(self.store.path) as conn:
                     verify_purchase_spec(conn, run["project_id"], spec)
@@ -631,7 +602,7 @@ class TaskRunner:
                 if error.code != "quote_unverified":
                     raise
                 reason = "报价无法核实，请重新询价" if quoted_purchase else "报价无法核实，暂不提交采购"
-                if spec.get("cpu_auto") and not spec.get("cpu_locked"):
+                if not quoted_purchase:
                     quote_issue = (reason, {"cloud_code": error.code})
                     continue
                 self._transition(run, unavailable, reason, {"cloud_code": error.code})
@@ -640,7 +611,7 @@ class TaskRunner:
             if not quoted.is_finite() or quoted < 0 or quoted > Decimal(config["max_price"]):
                 reason = ("报价高于已确认金额或无法核实，请重新询价" if quoted_purchase
                           else "报价超出预算或无法核实，暂不提交采购")
-                if spec.get("cpu_auto") and not spec.get("cpu_locked"):
+                if not quoted_purchase:
                     quote_issue = (reason, quote)
                     continue
                 self._transition(run, unavailable, reason, quote)
@@ -1111,10 +1082,8 @@ class TaskRunner:
                         record = target.get("last_instance") or current["snapshot"]["config"]["expected_instance"]
                         instance_history.save(conn, record | {"id": target["instance_id"], "project_id": run["project_id"]},
                                               "released", now, run["id"])
-                        conn.execute("INSERT OR IGNORE INTO refresh_requests VALUES ('instances',?,?)",
-                                     (run["project_id"], now))
-                        conn.execute("INSERT OR IGNORE INTO refresh_requests VALUES ('storage',?,?)",
-                                     (run["project_id"], now))
+                        refresh.submit(conn, "instances", run["project_id"], [run["project_id"]])
+                        refresh.submit(conn, "storage", run["project_id"], [run["project_id"]])
                         shutdown.retire_appointments(conn, run["project_id"], target, "released", now)
                         self._write_transition(conn, current, "succeeded", evidence["detail"],
                                                result | {"disposition": "released"}, policy_event="instance_released")
@@ -1159,8 +1128,7 @@ class TaskRunner:
                 with storage.connect(self.store.path) as conn, storage.transaction(conn):
                     current = self._current(conn, run)
                     if current is not None:
-                        conn.execute("INSERT OR IGNORE INTO refresh_requests VALUES ('instances',?,?)",
-                                     (run["project_id"], now))
+                        refresh.submit(conn, "instances", run["project_id"], [run["project_id"]])
                         self._write_transition(conn, current, "succeeded", evidence["detail"],
                                                result | {"disposition": "resized" if accepted else "resize_observed"})
                 return

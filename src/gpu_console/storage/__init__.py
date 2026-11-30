@@ -1,12 +1,16 @@
-"""SQLite connections and shared persistence used by the web and worker."""
+"""SQLite connections and shared persistence for the console services."""
 
 import json
+import os
 import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+SCHEMA_VERSION = 1
 
 _shared_connection: ContextVar[tuple[Path, sqlite3.Connection] | None] = ContextVar(
     "shared_sqlite_connection", default=None,
@@ -68,14 +72,6 @@ SCHEMA = """
     CREATE INDEX IF NOT EXISTS metrics_retention ON metrics(sampled_at);
     CREATE TABLE IF NOT EXISTS watches (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS stock_history (
-        watch_id TEXT NOT NULL, sampled_at INTEGER NOT NULL, available INTEGER,
-        error TEXT, PRIMARY KEY(watch_id, sampled_at)
-    );
-    CREATE INDEX IF NOT EXISTS stock_retention ON stock_history(sampled_at);
-    CREATE TABLE IF NOT EXISTS refresh_requests (
-        kind TEXT NOT NULL, scope TEXT NOT NULL, requested_at INTEGER NOT NULL, PRIMARY KEY(kind, scope)
     );
     CREATE TABLE IF NOT EXISTS templates (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL,
@@ -150,14 +146,37 @@ def shared_write(path: Path) -> Iterator[sqlite3.Connection]:
             _shared_connection.reset(context)
 
 
+def require_current_schema(conn: sqlite3.Connection) -> None:
+    if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        raise ValueError("数据库结构与当前服务不匹配，请使用当前结构的数据库或运行 gpu-admin migrate-db")
+
+
 def initialize(path: Path) -> None:
+    from gpu_console.storage.maintenance import process_lock
+
+    with process_lock(path.parent, ".schema.lock", blocking=True):
+        if path.exists() and path.stat().st_size:
+            with connect(path) as conn:
+                require_current_schema(conn)
+            return
+        with TemporaryDirectory(dir=path.parent) as temp:
+            prepared = Path(temp) / path.name
+            os.close(os.open(prepared, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            with connect(prepared) as conn:
+                conn.execute("PRAGMA journal_mode = WAL")
+                _create_schema(conn)
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            os.replace(prepared, path)
+
+
+def _create_schema(conn: sqlite3.Connection) -> None:
     from gpu_console.application.automation_rules import initialize as initialize_automation
     from gpu_console.application.instance_quotes import initialize as initialize_instance_quotes
     from gpu_console.application.instance_resize import initialize as initialize_resize
     from gpu_console.application.inventory_prices import initialize as initialize_inventory_prices
     from gpu_console.application.purchase_options import initialize as initialize_purchase_options
     from gpu_console.application.tasks import initialize as initialize_tasks
-    from gpu_console.application.watches import sync_bindings
     from gpu_console.mcp.auth import initialize as initialize_mcp_auth
     from gpu_console.mcp.common import initialize as initialize_mcp_tools
     from gpu_console.storage.availability import initialize as initialize_availability
@@ -176,36 +195,31 @@ def initialize(path: Path) -> None:
     from gpu_console.storage.storage_cost import initialize as initialize_storage_cost
     from gpu_console.worker.collection import initialize as initialize_collection
 
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with connect(path) as conn:
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.executescript(SCHEMA)
-        initialize_tasks(conn)
-        initialize_history(conn)
-        initialize_assets(conn)
-        initialize_resize(conn)
-        initialize_automation(conn)
-        initialize_instance_quotes(conn)
-        initialize_inventory_prices(conn)
-        initialize_purchase_options(conn)
-        initialize_mcp_auth(conn)
-        initialize_mcp_tools(conn)
-        initialize_refresh(conn)
-        initialize_catalog(conn)
-        initialize_collection(conn)
-        initialize_availability(conn)
-        initialize_capacity(conn)
-        initialize_availability_rollups(conn)
-        with transaction(conn):
-            sync_bindings(conn)
-        initialize_dashboard_usage(conn)
-        initialize_cardless(conn)
-        initialize_dashboard_cost(conn)
-        initialize_dashboard_cost_rollups(conn)
-        initialize_storage_cost(conn)
-        initialize_billing(conn)
-        initialize_billed_cost_rollups(conn)
-        conn.execute("INSERT OR IGNORE INTO settings(name,value) VALUES ('feishu_policy_since',?)", (str(now()),))
+    conn.executescript(SCHEMA)
+    initialize_tasks(conn)
+    initialize_history(conn)
+    initialize_assets(conn)
+    initialize_resize(conn)
+    initialize_automation(conn)
+    initialize_instance_quotes(conn)
+    initialize_inventory_prices(conn)
+    initialize_purchase_options(conn)
+    initialize_mcp_auth(conn)
+    initialize_mcp_tools(conn)
+    initialize_refresh(conn)
+    initialize_catalog(conn)
+    initialize_collection(conn)
+    initialize_availability(conn)
+    initialize_capacity(conn)
+    initialize_availability_rollups(conn)
+    initialize_dashboard_usage(conn)
+    initialize_cardless(conn)
+    initialize_dashboard_cost(conn)
+    initialize_dashboard_cost_rollups(conn)
+    initialize_storage_cost(conn)
+    initialize_billing(conn)
+    initialize_billed_cost_rollups(conn)
+    conn.execute("INSERT INTO settings(name,value) VALUES ('feishu_policy_since',?)", (str(now()),))
 
 
 def get_settings(conn: sqlite3.Connection) -> dict:

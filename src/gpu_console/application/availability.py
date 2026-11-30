@@ -19,6 +19,7 @@ MODES = {"off", "advance", "when_available"}
 POOL_BY_INSTANCE_TYPE = catalog.POOL_BY_INSTANCE_TYPE
 INSTANCE_TYPE_BY_POOL = {pool: kind for kind, pool in POOL_BY_INSTANCE_TYPE.items()}
 CardThreshold = Literal[1, 2, 4, 8]
+TrendSource = Literal["pool", "watch"]
 
 
 def _hour_start(timestamp: int) -> int:
@@ -34,8 +35,8 @@ def _expected_hours(since: int, now: int) -> dict[int, int]:
     }
 
 
-def _hourly_counts(conn: Connection, source: str, key: str | None, since: int, now: int) -> list[dict]:
-    rows = availability.sample_counts(conn, source, key, since, now, hourly=True) if key else []
+def _hourly_counts(conn: Connection, key: str | None, since: int, now: int) -> list[dict]:
+    rows = availability.capacity_counts(conn, key, since, now, hourly=True) if key else []
     counts = {row["start"]: row for row in rows}
     return [
         {
@@ -80,17 +81,6 @@ def _watch_item(row: Row) -> dict:
         "gpu_model": spec.get("gpu_model", ""), "instance_type": "spot" if spec.get("charge_type") == "Spot" else "uhost",
         "watch_id": row["id"], "spec": spec,
     }
-
-
-def _catalog_item(row: Row) -> dict:
-    return {
-        "key": row["key"], "name": row["gpu_model"], "region": row["region"], "zone": row["zone"],
-        "gpu_model": row["gpu_model"], "instance_type": row["instance_type"], "watch_id": None, "spec": None,
-    }
-
-
-def _fresh(available: bool | None, observed_at: int | None, now: int, interval: int) -> bool | None:
-    return available if observed_at is not None and 0 <= now - observed_at <= 2 * interval else None
 
 
 def _stock_references(rows: list[dict]) -> dict[tuple, dict]:
@@ -144,10 +134,10 @@ def _capacity_counts(
 ) -> tuple[dict, list[dict]]:
     expected = _expected_hours(since, now)
     if hourly:
-        hours = _hourly_counts(conn, "capacity", key, since, now)
+        hours = _hourly_counts(conn, key, since, now)
         return ({name: sum(row[name] for row in hours)
                  for name in ("available_count", "known_count", "expected_count")}, hours)
-    totals = (availability.sample_counts(conn, "capacity", key, since, now, hourly=False)[0]
+    totals = (availability.capacity_counts(conn, key, since, now, hourly=False)[0]
               if key else {"available_count": 0, "known_count": 0})
     return totals | {"expected_count": sum(expected.values())}, []
 
@@ -244,14 +234,10 @@ def _watch_query(conn: Connection, project_id: str, now: int, key: str | None, f
 
 
 def query(
-    conn: Connection, *, source: str, now: int, project_id: str | None = None, key: str | None = None,
+    conn: Connection, *, source: TrendSource, now: int, project_id: str | None = None, key: str | None = None,
     gpu_model: str | None = None, region: str | None = None, zone: str | None = None,
     instance_type: str | None = None, limit: int = 50, offset: int = 0, card_threshold: CardThreshold = 1,
 ) -> dict:
-    if source not in {"catalog", "watch", "pool"}:
-        raise ValueError("库存数据来源无效")
-    if source == "watch" and not project_id:
-        raise ValueError("请为关注规格选择项目")
     if not 1 <= limit <= 100 or offset < 0:
         raise ValueError("库存分页范围无效")
     if card_threshold not in (1, 2, 4, 8):
@@ -264,36 +250,12 @@ def query(
     try:
         if source == "pool":
             return _pool_query(conn, now, now - availability.WINDOW_SECONDS, key, filters, limit, offset, card_threshold, project_id)
-        if source == "watch":
+        if source == "watch" and project_id:
             return _watch_query(conn, project_id, now, key, filters, limit, offset)
-        return _query_catalog(conn, now, key, filters, limit, offset)
+        raise ValueError("请为关注规格选择项目" if source == "watch" else "库存数据来源无效")
     finally:
         if owns_snapshot:
             conn.rollback()
-
-
-def _query_catalog(conn: Connection, now: int, key: str | None, filters: dict, limit: int, offset: int) -> dict:
-    since = now - availability.WINDOW_SECONDS
-    expected_count = sum(_expected_hours(since, now).values())
-    rows, total = availability.list_catalog(conn, filters, since=since, now=now, key=key,
-                                            limit=1 if key is not None else limit, offset=0 if key is not None else offset)
-    latest = availability.latest_catalog_round(conn, now)
-    interval = storage.get_settings(conn)["catalog_seconds"]
-    items = []
-    for row in rows:
-        state, observed_at = availability.latest_catalog(conn, row["key"], latest)
-        counts = availability.sample_counts(conn, "catalog", row["key"], since, now, hourly=False)[0]
-        items.append(_catalog_item(row) | dict(counts) | {
-            "available": _fresh(state, observed_at, now, interval), "observed_at": observed_at,
-            "expected_count": expected_count,
-        })
-    detail = None
-    if key is not None:
-        if not items:
-            raise KeyError("未找到对应的目录状态记录")
-        detail = {"item": items[0], "hours": _hourly_counts(conn, "catalog", key, since, now),
-                  "recommended": [], "tight": [], "recommendation_status": "insufficient", "reminder": None}
-    return {"as_of": now, "since": since, "source": "catalog", "items": items, "total": total, "detail": detail}
 
 
 def set_reminder(

@@ -19,22 +19,6 @@ def initialize(conn: Connection) -> None:
             PRIMARY KEY(project_id,instance_id)
         )
     """)
-    for row in conn.execute("""
-        SELECT id,project_id,snapshot,result,updated_at FROM task_runs
-        WHERE state='succeeded' AND json_extract(snapshot,'$.kind')='terminate'
-          AND json_extract(result,'$.disposition')='released'
-          AND NOT EXISTS (
-              SELECT 1 FROM instance_history h WHERE h.project_id=task_runs.project_id
-                AND h.instance_id=json_extract(task_runs.snapshot,'$.config.instance_id')
-                AND h.state='released'
-          )
-    """).fetchall():
-        config = json.loads(row["snapshot"])["config"]
-        record = config.get("expected_instance", {}) | {"id": config["instance_id"], "project_id": row["project_id"]}
-        result = json.loads(row["result"])
-        if result.get("gpu_model"):
-            record["gpu_model"] = result["gpu_model"]
-        save(conn, record, "released", result.get("instance_review", {}).get("checked_at") or row["updated_at"], row["id"])
 
 
 def projection(instance: dict) -> dict:

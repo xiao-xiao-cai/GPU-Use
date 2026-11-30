@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onScopeDispose, ref, watch } from 'vue'
-import { request, RequestError, requestId, type Channel, type InstancePurchasePreview, type InstanceQuote,
+import { query, request, RequestError, requestId, type Channel, type ComputeSpec, type InstancePurchasePreview, type InstanceQuote,
   type InstanceStorageSelection, type Run, type Spec } from '../api/client'
 import { waitForNextRead } from '../api/refresh'
 import { useLocationNames, type CatalogRow } from '../catalog'
-import { chargeLabels, errorMessage, timeLabel, useSnapshot } from '../display'
+import { chargeLabels, errorMessage, runAlertType, runDetail, runStatus, timeLabel, useSnapshot } from '../display'
 import SpecFields from './SpecFields.vue'
 import InstanceStorageFields from './InstanceStorageFields.vue'
 
@@ -13,9 +13,9 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ close: []; showRun: [id: string]; created: [] }>()
 const open = ref(true)
-const spec = ref<Spec>({
+const spec = ref<ComputeSpec>({
   region: '', zone: '', gpu_model: '', gpu: 0, cpu: 0, memory_gb: 0,
-  image_id: '', disks: [], charge_type: 'Postpay',
+  image_id: '', charge_type: 'Postpay',
 })
 const form = ref<InstanceType<typeof SpecFields>>()
 const storageForm = ref<InstanceType<typeof InstanceStorageFields>>()
@@ -44,11 +44,6 @@ let submitRequest: AbortController | undefined
 let trackingRequest: AbortController | undefined
 let confirmationId = ''
 
-const resultLabels: Record<string, string> = {
-  queued: '创建已排队', waiting: '等待后台处理', reconciling: '核对云端创建结果', manual_review: '需要人工核对',
-  succeeded: '实例已创建并确认有卡', failed: '本次创建未完成', expired: '本次申请已过期',
-  canceled: '本次申请已停止', missed: '本次申请已跳过', reviewed: '创建结果已核对',
-}
 const finalStates = ['succeeded', 'failed', 'expired', 'canceled', 'missed', 'manual_review', 'reviewed']
 const requoteStates = ['failed', 'expired', 'canceled', 'missed']
 const paidStorage = computed(() => storage.value.shared_storage?.mode === 'cfs_create'
@@ -135,9 +130,7 @@ async function getQuote() {
   const active = new AbortController()
   quoteRequest = active
   const { signal } = active
-  const snapshot = JSON.parse(JSON.stringify({
-    ...spec.value, disks: storageForm.value?.resolvedDisks(), shared_storage: storage.value.shared_storage,
-  })) as Spec
+  const snapshot = JSON.parse(JSON.stringify({ ...spec.value, ...storage.value })) as Spec
   const systemBacking = storageForm.value?.systemBacking
   quoting.value = true
   try {
@@ -187,7 +180,7 @@ async function track(id: string) {
   error.value = ''
   try {
     while (!signal.aborted) {
-      const current = await request<Run>('/runs/' + encodeURIComponent(id), { signal })
+      const current = await request<Run>('/runs/' + encodeURIComponent(id) + query({ project_id: props.projectId }), { signal })
       signal.throwIfAborted()
       if (current.project_id !== props.projectId) throw new Error('创建记录所属项目与当前项目不符。')
       run.value = current
@@ -252,7 +245,7 @@ async function confirm() {
   <ElDialog v-model="open" title="创建实例" width="min(48rem, calc(100% - 24px))" top="5vh" append-to-body
     :show-close="!submitting" :close-on-press-escape="!submitting" :close-on-click-modal="false" @closed="emit('close')">
     <ElForm class="create-instance-form" label-position="top" @submit.prevent>
-      <p class="muted">当前项目 {{ projectName || projectId }} · 创建 1 台实例</p>
+      <p class="status-line">项目 {{ projectName || projectId }}</p>
       <ElAlert v-if="operationBlock && !run" :title="operationBlock" type="warning" :closable="false" />
       <ElSkeleton v-if="catalogLoading && !catalog.success_at" animated :rows="3" aria-label="正在读取机型目录" />
       <div v-if="!catalogLoading && !catalog.data.length">
@@ -260,7 +253,7 @@ async function confirm() {
         <ElButton @click="readCatalog">重新读取目录</ElButton>
       </div>
       <SpecFields ref="form" v-model="spec" :project-id="projectId" :catalog="catalog.data" :catalog-error="catalogError"
-        :disabled="specLocked" allow-spot require-quantity managed-storage />
+        :disabled="specLocked" />
       <InstanceStorageFields ref="storageForm" v-model="storage" :project-id="projectId" :location="spec"
         :gpu-model="spec.gpu_model" :charge-type="spec.charge_type" :image-id="spec.image_id" :disabled="specLocked" paid />
       <fieldset class="purchase-fields" :disabled="specLocked">
@@ -275,7 +268,6 @@ async function confirm() {
               <ElInputNumber v-model="windowMinutes" :min="1" :max="10080" :step="1" :disabled="specLocked" />
             </ElFormItem>
           </div>
-          <p v-if="retry" class="muted">从确认时开始计时。后台在等待期内核对库存和报价，最多购买 1 台。</p>
         </template>
         <ElFormItem label="结果通知">
           <ElCheckboxGroup v-model="channels" :disabled="specLocked">
@@ -288,38 +280,39 @@ async function confirm() {
           <ElInput v-model.trim="email" type="email" maxlength="254" :disabled="specLocked" />
         </ElFormItem>
       </fieldset>
-      <p v-if="quoting" role="status">{{ needsPreview ? '后台正在核对配置和预算。' : '后台正在查库存和实时报价。' }}</p>
-      <section v-if="confirmation && !run" class="quote-summary" aria-label="待确认报价">
-        <h3>{{ preview ? (preview.retry ? '等待创建预览' : '创建预览') : '平台实时报价' }}</h3>
-        <p class="quote-price">{{ preview ? `实例上限 ¥${preview.max_price}` : quote?.price }} {{ quoteUnit }}</p>
-        <p>{{ zoneName(confirmation) }} · {{ confirmation.gpu_model }} × {{ confirmation.gpu }} ·
-          {{ confirmation.cpu }} vCPU · {{ confirmation.memory_gb }} GB · {{ chargeLabels[confirmation.charge_type] }}
-          <template v-if="confirmation.quantity"> · {{ confirmation.quantity }} {{ confirmation.charge_type === 'Day' ? '天' : '月' }}</template>
-        </p>
-        <p v-if="diskSummary">磁盘 {{ diskSummary }}</p>
-        <p v-if="storageSummary">{{ storageSummary }}</p>
-        <p>通知 {{ (preview?.channels ?? channels).map(channel => channelLabels[channel]).join('、') }}
-          <template v-if="preview?.email || (channels.includes('email') && email)"> · {{ preview?.email || email }}</template>
-        </p>
-        <template v-if="preview">
-          <p v-if="preview.retry">确认后开始等待，最长 {{ preview.window_seconds / 60 }} 分钟 · 最多 1 台</p>
-          <p class="muted">{{ quoteValid ? '预览有效至 ' + timeLabel(preview.expires_at) : '预览已过期' }}</p>
-        </template>
-        <template v-else>
-          <p class="muted">询价 {{ timeLabel(quote?.quoted_at) }} · {{ quoteValid ? '有效至 ' + timeLabel(quote?.expires_at) : '报价已过期' }}</p>
-          <p class="muted">创建前会重新询价，报价上涨时停止。实际金额以平台订单为准。</p>
-        </template>
+      <p v-if="quoting" class="status-line" role="status">{{ needsPreview ? '正在核对配置和预算…' : '正在询价…' }}</p>
+      <section v-if="confirmation && !run" class="quote-summary" aria-labelledby="instance-quote-title">
+        <header class="section-heading">
+          <h3 id="instance-quote-title">{{ preview ? '实例报价上限' : '平台实时报价' }}</h3>
+          <p class="quote-price">{{ preview ? preview.max_price : quote?.price }} <small>{{ quoteUnit }}</small></p>
+        </header>
+        <dl class="quote-facts">
+          <div><dt>配置</dt><dd>{{ zoneName(confirmation) }} · {{ confirmation.gpu_model }} × {{ confirmation.gpu }} ·
+            {{ confirmation.cpu }} vCPU · {{ confirmation.memory_gb }} GB · {{ chargeLabels[confirmation.charge_type] }}
+            <template v-if="confirmation.quantity"> · {{ confirmation.quantity }} {{ confirmation.charge_type === 'Day' ? '天' : '月' }}</template>
+          </dd></div>
+          <div v-if="diskSummary"><dt>磁盘</dt><dd>{{ diskSummary }}</dd></div>
+          <div v-if="storageSummary"><dt>共享存储</dt><dd>{{ storageSummary }}</dd></div>
+          <div><dt>通知</dt><dd>{{ (preview?.channels ?? channels).map(channel => channelLabels[channel]).join('、') }}
+            <template v-if="preview?.email || (channels.includes('email') && email)"> · {{ preview?.email || email }}</template>
+          </dd></div>
+          <div v-if="preview?.retry"><dt>等待</dt><dd>确认后开始，最长 {{ preview.window_seconds / 60 }} 分钟，最多购买 1 台</dd></div>
+        </dl>
+        <p class="status-line" :data-stale="!quoteValid">{{ quoteValid
+          ? '有效至 ' + timeLabel(preview?.expires_at ?? quote?.expires_at)
+          : (preview ? '预览已过期' : '报价已过期') }}</p>
+        <p v-if="!preview" class="status-line">创建前重新询价。报价上涨时停止，实际金额以平台订单为准。</p>
       </section>
-      <ElAlert v-if="run" :title="resultLabels[run.state] || run.state" :description="run.reason || undefined"
-        :type="run.state === 'succeeded' ? 'success' : requoteStates.includes(run.state) || run.state === 'manual_review' ? 'warning' : 'info'"
+      <ElAlert v-if="run" :title="runStatus(run)" :description="runDetail(run) || undefined"
+        :type="runAlertType(run)"
         :closable="false" show-icon />
       <p v-if="run && preview?.retry && !finalStates.includes(run.state)" class="muted">
         等待截止 {{ timeLabel(run.deadline_at) }}<template v-if="run.next_check"> · 下次检测 {{ timeLabel(run.next_check) }}</template>
       </p>
       <ElAlert v-if="error" :title="error" type="warning" :closable="false" show-icon />
-      <div class="create-instance-actions">
+      <div class="create-instance-actions section-actions">
         <ElButton :disabled="submitting" @click="open = false">关闭</ElButton>
-        <ElButton v-if="run" type="primary" link @click="emit('showRun', run.id)">查看任务中心</ElButton>
+        <ElButton v-if="run" type="primary" link @click="emit('showRun', run.id)">查看运行回执</ElButton>
         <ElButton v-if="run && error && !tracking" @click="track(run.id)">重新读取结果</ElButton>
         <ElButton v-if="uncertainSubmit || (!run && quoteValid)" type="primary" :loading="submitting"
           :disabled="!!operationBlock && !uncertainSubmit" @click="confirm">
@@ -342,6 +335,11 @@ async function confirm() {
 .quote-summary { display: grid; gap: 6px; border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
 .quote-summary h3 { margin: 0; }
 .quote-price { font-size: 1.3rem; font-weight: 650; }
+.quote-price small { color: var(--muted); font-weight: 500; }
+.quote-facts { display: grid; gap: 6px; margin: 0; }
+.quote-facts > div { display: grid; grid-template-columns: 4rem minmax(0, 1fr); gap: 8px; }
+.quote-facts dt { color: var(--muted); }
+.quote-facts dd { margin: 0; overflow-wrap: anywhere; }
 .create-instance-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .create-instance-actions > .el-button { margin: 0; }
 @media (max-width: 767px) {

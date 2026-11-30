@@ -218,6 +218,7 @@ def mcp_instances(tmp_path, monkeypatch):
             conn.execute("INSERT INTO snapshots VALUES ('projects','',?,?,NULL)", (json.dumps([{"id": PROJECT}]), now))
             conn.execute("INSERT INTO snapshots VALUES ('catalog','',?,?,NULL)", (json.dumps([
                 SCOPE | {"gpu_model": "4090", "instance_type": "uhost",
+                         "specs": [{"gpu": 1, "cpu": 16, "memory_gb": 64}],
                          "disks": [{"purpose": "system", "type": "CLOUD_SSD", "default_size_gb": 100}]},
             ]), now))
 
@@ -251,16 +252,17 @@ def test_mcp_release_consumes_project_bound_preview_and_replays_receipt(mcp_inst
 
 def test_mcp_create_requires_a_single_confirmed_project_quote(mcp_instances):
     config, call = mcp_instances
-    spec = SCOPE | {"gpu_model": "4090", "gpu": 1, "cpu": 16, "memory_gb": 64, "cpu_platform": "AMD",
-                    "image_id": "image-a", "charge_type": "Postpay",
-                    "disks": [{"purpose": "system", "type": "CLOUD_SSD", "size_gb": 100}]}
+    spec = SCOPE | {"gpu_model": "4090", "gpu": 1, "cpu": 16, "memory_gb": 64,
+                    "image_id": "image-a", "charge_type": "Postpay"}
     quote_request = {"project_id": PROJECT, "spec": spec, "request_id": "quote-request"}
     quote = call("gpu_request_instance_quote", quote_request)
-    assert quote["state"] == "queued" and quote["spec"] == spec and quote["price_unit"] == "CNY/hour"
+    assert quote["state"] == "queued" and quote["price_unit"] == "CNY/hour"
+    assert quote["spec"] == spec | {"disks": [{"purpose": "system", "type": "CLOUD_SSD", "size_gb": 100}]}
     assert call("gpu_request_instance_quote", quote_request) == quote
 
     with storage.connect(config.db) as conn, storage.transaction(conn):
-        conn.execute("UPDATE instance_quotes SET state='ready',price='4.2',quoted_at=?,expires_at=? WHERE id=?",
+        conn.execute("""UPDATE instance_quotes SET state='ready',price='4.2',quoted_at=?,expires_at=?,
+                        config=json_set(config,'$.cpu_platform','Auto') WHERE id=?""",
                      (storage.now(), storage.now() + 300, quote["quote_id"]))
     quote_scope = {"project_id": PROJECT, "quote_id": quote["quote_id"]}
     assert call("gpu_get_instance_quote", quote_scope)["price"] == "4.2"
@@ -279,11 +281,11 @@ def test_mcp_queues_one_purchase_from_an_explicit_price_limit_without_a_quote(mc
     config, call = mcp_instances
     draft = {
         "project_id": PROJECT, "max_price": "4.5", "window_seconds": 3600,
-        "spec": SCOPE | {"gpu_model": "4090", "gpu": 1, "cpu": 16, "memory_gb": 64, "cpu_platform": "AMD",
+        "spec": SCOPE | {"gpu_model": "4090", "gpu": 1, "cpu": 16, "memory_gb": 64,
                          "image_id": "image-a", "charge_type": "Postpay"},
     }
     preview = call("gpu_preview_instance_purchase_request", draft)
-    assert preview["configuration"]["config"]["disks"] == [
+    assert preview["configuration"]["config"]["zone_storage"][0]["disks"] == [
         {"purpose": "system", "type": "CLOUD_SSD", "size_gb": 100},
     ]
     order = {"project_id": PROJECT, "preview_id": preview["preview_id"], "request_id": "retry-purchase"}

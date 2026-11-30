@@ -66,31 +66,7 @@ def initialize(conn: Connection) -> None:
             batch_id TEXT, PRIMARY KEY(scope,kind)
         );
         CREATE INDEX IF NOT EXISTS image_sources_due ON image_sources(next_at);
-        CREATE TABLE IF NOT EXISTS image_catalog_migrations (name TEXT PRIMARY KEY);
     """)
-    with storage.transaction(conn):
-        migrated = conn.execute("INSERT OR IGNORE INTO image_catalog_migrations VALUES ('container-images')")
-        if migrated.rowcount:
-            for scope, batch_id in conn.execute("SELECT scope,MAX(batch_id) FROM image_sources GROUP BY scope").fetchall():
-                if batch_id is None:
-                    queue_images(conn, *json.loads(scope))
-                else:
-                    # Keep in-flight receipts and also refresh categories finished by the old release.
-                    conn.execute(
-                        "UPDATE image_sources SET next_at=MIN(next_at,?) WHERE scope=? AND batch_id IS NULL",
-                        (storage.now(), scope),
-                    )
-
-
-def _platform_locations(conn: Connection) -> list[dict]:
-    locations = storage.snapshot(conn, "locations")
-    if locations["success_at"] is not None:
-        return locations["data"]
-    # Before the first location sync, keep locations already present in the previous release's catalog.
-    return [
-        {"region": row["region"], "zone": row["zone"], "name": row.get("zone_name")}
-        for row in storage.snapshot(conn, "catalog")["data"] if row.get("region") and row.get("zone")
-    ]
 
 
 def locations(conn: Connection) -> dict:
@@ -99,7 +75,7 @@ def locations(conn: Connection) -> dict:
         (zone.rsplit("-", 1)[0], zone): {"region": zone.rsplit("-", 1)[0], "zone": zone}
         for zone in ZONE_NAMES
     }
-    catalog.update({(row["region"], row["zone"]): row for row in _platform_locations(conn)})
+    catalog.update({(row["region"], row["zone"]): row for row in snapshot["data"]})
     rows = []
     for (region, zone), row in sorted(catalog.items()):
         platform_name = row.get("name")
@@ -112,7 +88,7 @@ def locations(conn: Connection) -> dict:
 
 
 def location_known(conn: Connection, region: str, zone: str) -> bool:
-    return any((row["region"], row["zone"]) == (region, zone) for row in _platform_locations(conn))
+    return any((row["region"], row["zone"]) == (region, zone) for row in storage.snapshot(conn, "locations")["data"])
 
 
 def project_known(conn: Connection, project_id: str) -> bool:

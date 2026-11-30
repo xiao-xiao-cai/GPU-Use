@@ -3,6 +3,7 @@
 import argparse
 import json
 import time
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
@@ -12,6 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 
 PROJECTS = [{"id": "sample", "name": "实验项目"}, {"id": "sample-b", "name": "备用项目"}]
+BEIJING = timezone(timedelta(hours=8))
 CHANNELS = {"site": True, "feishu": True, "email": True}
 SETTINGS = {
     "project_id": "sample", "read_only": False, "restore_gate": False, "status": {},
@@ -19,6 +21,17 @@ SETTINGS = {
     "task_stock_seconds": 120, "retention_days": 30, "idle_minutes": 30,
     "idle_threshold": 10, "idle_warmup_minutes": 10, "idle_channels": ["site"],
     "idle_email_recipient": None, "channels": CHANNELS,
+    "idle_schedule": {"mode": "all_day", "windows": []},
+    "notification_repeat_minutes": {channel: 0 for channel in CHANNELS},
+    "notification_rules": {
+        "email_recipient": None,
+        "idle_recovery": {"enabled": False, "channels": ["site"]},
+        "gpu_memory_high": {"enabled": False, "channels": ["site"], "threshold": 90, "duration_minutes": 10},
+        "monitoring": {"enabled": False, "channels": ["site"]},
+        "watch_stock": {"enabled": False, "channels": ["site"]},
+    },
+    "feishu": {"mode": "webhook", "signing_configured": False, "keyword": ""},
+    "feishu_event_policy": {"events": ["instance_started", "instance_stopped"], "capacity_wait_minutes": 30},
 }
 
 
@@ -77,7 +90,8 @@ def scheduled_task():
         "id": "sample-task", "project_id": "sample", "name": "每日巡检", "kind": "inspection",
         "version": 1, "status": "active", "next_at": now() + 1800,
         "schedule": {"type": "daily", "at": now() + 1800}, "window_seconds": 7200,
-        "config": {}, "channels": ["site"],
+        "config": {}, "channels": ["site"], "notification_events": [], "view": "current",
+        "deleted_at": None, "purge_at": None, "pending_reason": None, "last_run": None,
     }
 
 
@@ -123,7 +137,7 @@ def cancel_review_runs(scenario):
         "reason": "撤销待确认，请核对原预约及当前云端时间",
         "scheduled_at": timestamp - 1200, "deadline_at": timestamp + 600, "updated_at": timestamp - 120,
         "snapshot": {"config": config}, "result": result,
-        "operations": [{"action": "cancel_shutdown", "state": "accepted"}], "audit": [],
+        "operations": [{"action": "cancel_shutdown", "state": "accepted"}], "audit": [], "shutdown_reviewable": True,
     }
     runs = {run["id"]: run}
     if scenario == "cancel-review-mixed":
@@ -135,8 +149,9 @@ def cancel_review_runs(scenario):
 CATALOG = [
     {
         "region": "cn-east", "zone": "cn-east-01", "zone_name": "华东一区", "gpu_model": "A100",
-        "status": "available", "instance_type": "on_demand", "cpu_platforms": ["Intel"],
-        "specs": [{"gpu": 1, "cpu": 8, "memory_gb": 32}, {"gpu": 2, "cpu": 16, "memory_gb": 64}],
+        "status": "available", "instance_type": "uhost", "cpu_platforms": ["Intel"],
+        "specs": [{"gpu": 1, "cpu": 8, "memory_gb": 32}, {"gpu": 2, "cpu": 16, "memory_gb": 64},
+                  {"gpu": 4, "cpu": 32, "memory_gb": 128}],
     },
     {
         "region": "cn-north", "zone": "cn-north-01", "zone_name": "华北一区", "gpu_model": "L40S",
@@ -184,6 +199,11 @@ def pool_stock():
     ]
 
 
+def catalog_spec_key(row, index):
+    pool = "spot" if row["instance_type"] == "spot" else "exclusive"
+    return f"{row['zone']}-{row['gpu_model']}-{pool}-{index}"
+
+
 def inventory_overview(listings, include_spot):
     def key(row, pool):
         return row["region"], row["zone"], row["gpu_model"], pool
@@ -199,7 +219,7 @@ def inventory_overview(listings, include_spot):
         observed = stock.get(identity, {"state": "unknown", "remaining_cards": None, "provider_updated_at": None})
         remaining = observed["remaining_cards"]
         specs = [
-            spec | {"catalog_spec_id": f"{zone}-{model}-{pool}-{index}", "hourly_rate": None, "quote_failed": False,
+            spec | {"catalog_spec_id": catalog_spec_key(listing, index), "hourly_rate": None, "quote_failed": False,
                     "available": None if remaining is None else remaining >= spec["gpu"]}
             for index, spec in enumerate(listing.get("specs", []))
         ]
@@ -211,6 +231,72 @@ def inventory_overview(listings, include_spot):
                              "source": None, "stale": False},
         })
     return snapshot(result)
+
+
+def catalog_specs(listings):
+    return {spec["catalog_spec_id"]: {
+        **{key: row[key] for key in ("region", "zone", "gpu_model")},
+        **{key: spec[key] for key in ("gpu", "cpu", "memory_gb")},
+        "charge_type": "Spot" if row["pool"] == "spot" else "Postpay",
+    } for row in inventory_overview(listings, True)["data"] for spec in row["specs"]}
+
+
+def watch_record(watch_id, project_id, name, spec_id, spec, *, available=None, version="1"):
+    return {"id": watch_id, "project_id": project_id, "name": name, "spec": spec, "catalog_spec_id": spec_id,
+            "version": version, "binding_status": "bound", "primary_watch_id": watch_id,
+            "state": "known" if available is not None else "unknown", "remaining_cards": 8 if available else None,
+            "provider_updated_at": now() - 10 if available else None, "capacity_checked_at": now() - 10 if available else None,
+            "available": available, "success_at": now() - 10 if available else None, "error": None, "history": []}
+
+
+def sample_usage(range_):
+    timestamp = now()
+    date = datetime.fromtimestamp(timestamp, BEIJING).date().isoformat()
+    return {"as_of": timestamp, "since": timestamp - 86400, "range": range_, "recording_since": timestamp - 86400,
+            "gpu_hours": 4.0, "average_utilization": 35.0, "instances_used": 1,
+            "days": [{"date": date, "gpu_hours": 4.0, "average_utilization": 35.0, "coverage": 0.8,
+                      "covered_seconds": 5760, "elapsed_seconds": 7200}],
+            "instances": [{"instance_id": "train-a", "name": "训练环境 A", "gpu_model": "A100", "gpu_hours": 4.0,
+                           "average_utilization": 35.0, "current": True}],
+            "automation": {"confirmed_shutdowns": 1, "reminded": 0, "needs_review": 1, "capacity_waits": 1,
+                           "capacity_completed": 1, "average_wait_seconds": 180, "recent": []}}
+
+
+def sample_costs(path, basis):
+    timestamp = now()
+    date = datetime.fromtimestamp(timestamp, BEIJING).date().isoformat()
+    cycle = date[:7]
+    coverage = {"status": "ready", "synced_at": timestamp - 3600, "first_synced_cycle": cycle,
+                "last_synced_cycle": cycle, "expected_since_cycle": cycle, "pending_cycles": [],
+                "failed_cycles": [], "open_cycle": cycle}
+    totals = {"cash_cny": "3.20", "order_amount_cny": "3.50", "free_credit_cny": "0.30",
+              "coupon_cny": "0.00", "order_count": 1, "review_order_count": 0}
+    zero = {"cash_cny": "0.00", "order_amount_cny": "0.00", "free_credit_cny": "0.00",
+            "coupon_cny": "0.00", "order_count": 0, "review_order_count": 0}
+    breakdown = {"compute": totals, "storage": zero, "image": zero, "other": zero}
+    if path == "/dashboard/costs/storage":
+        return {"data": [], "project_only": zero, "coverage": coverage}
+    if path == "/dashboard/costs/orders":
+        return {"data": [], "total": 0}
+    details = {"low_load_windows": [], "boot_waits": []}
+    if path == "/dashboard/costs/details":
+        return details
+    usage = {"gpu_hours": 4.0, "recovered_gpu_hours": 0, "weighted_gpu_hours": 1.4, "monitored_gpu_hours": 3.2,
+             "unmonitored_gpu_hours": 0.8, "low_gpu_hours": 0.6, "idle_instance_hours": 0.3,
+             "low_load_cost_cny": "0.48", "low_load_cost_ratio": 0.15, "idle_cost_cny": "0.24",
+             "cost_per_weighted_gpu_hour_cny": "2.29", "matched_compute_cost_cny": "3.20",
+             "matched_gpu_hours": 4, "matched_monitored_gpu_hours": 3.2}
+    return usage | details | {"as_of": timestamp, "recording_since": timestamp - 86400, "data_through": timestamp,
+        "aggregation_pending": False, "billing": {"basis": basis, "totals": totals | {"by_category": breakdown},
+            "project_only": zero | {"by_category": breakdown}, "coverage": coverage, "latest_order_at": timestamp - 3600,
+            "project_latest_order_at": timestamp - 3600, "provisional_days": [],
+            "days": {date: totals | {"by_category": breakdown}}, "instances": {}},
+        "today_estimate": {"status": "ready", "date": date, "compute_cny": "1.60", "storage_cny": "0.00", "total_cny": "1.60",
+            "low_load_cost_cny": None, "low_load_cost_ratio": None, "idle_cost_cny": None, "cost_per_weighted_gpu_hour_cny": None,
+            "unpriced_instance_hours": 0, "unpriced_storage_hours": 0, "review_resource_count": 0,
+            "compute_data_through": timestamp, "storage_data_through": None, "project_only_storage_cny": None, "instances": {}},
+        "days": [usage | {"date": date}], "instances": [usage | {"instance_id": "train-a", "name": "训练环境 A",
+            "gpu_model": "A100", "current": True}]}
 
 
 def pool_heatmap_samples(row, timestamp):
@@ -271,7 +357,7 @@ def pool_trends(parameters, scenario="normal"):
 def purchase_task():
     return scheduled_task() | {
         "id": "sample-purchase", "name": "库存检测", "kind": "acquire", "next_at": now() + 3600,
-        "config": {"max_price": "8", "purchase_limit": 1, "skip_if_match": True},
+        "config": TASK_SPEC | {"max_price": "8", "purchase_limit": 1, "skip_if_match": True},
     }
 
 
@@ -280,11 +366,13 @@ SPEC = {
     "memory_gb": 32, "cpu_platform": "Intel", "image_id": "fixture-image",
     "disks": [{"purpose": "system", "type": "CLOUD_SSD", "size_gb": 50}], "charge_type": "Postpay",
 }
+LOCATION = {"region": SPEC["region"], "zone": SPEC["zone"]}
+TASK_SPEC = {key: SPEC[key] for key in ("gpu_model", "gpu", "cpu", "memory_gb", "charge_type", "image_id")} | {
+    "zones": [LOCATION], "zone_storage": [LOCATION | {"disks": SPEC["disks"]}],
+}
 REPAIR_TASK = purchase_task() | {
-    "id": "sample-budget-task", "project_id": "sample-b", "name": "备用项目采购", "status": "completed", "next_at": None,
+    "id": "sample-budget-task", "project_id": "sample-b", "name": "备用项目采购", "status": "completed", "view": "history", "next_at": None,
     "schedule": {"type": "once", "at": now() - 3703}, "template_id": "sample-budget-template", "template_version": 1,
-    "config": SPEC | {"zones": [{"region": SPEC["region"], "zone": SPEC["zone"]}], "max_price": "8",
-                      "purchase_limit": 1, "skip_if_match": True},
 }
 REPAIR_TEMPLATE = {
     "id": REPAIR_TASK["template_id"], "project_id": "sample-b", "name": "备用项目规格", "version": 2,
@@ -414,6 +502,8 @@ class FixtureHandler(SimpleHTTPRequestHandler):
     refreshes = {}
     project_refreshes = count(1)
     settings_changes = {}
+    mcp_keys = {"sample-key": {"id": "sample-key", "name": "模拟 Codex 客户端", "manage": True, "ssh": False,
+                   "status": "active", "created_at": now() - 3600, "last_used_at": None, "expires_at": now() + 90 * 86400}}
     notifications = {
         101: notification(101, "sample-event", "site", state="delivered"),
         102: notification(102, "sample-event", "feishu", state="failed", error="模拟投递超时"),
@@ -429,18 +519,17 @@ class FixtureHandler(SimpleHTTPRequestHandler):
         204: notification(204, "watch-stock", "site", title="备用项目关注规格到货", event_type="stock",
                           project_id="sample-b", state="delivered", watch_id="sample-stock-watch"),
         205: notification(205, "exact-spec", "site", title="可添加关注的到货规格", event_type="stock",
-                          project_id="sample-b", state="delivered", spec=SPEC | {"gpu": 2, "cpu": 16, "memory_gb": 64}),
+                          project_id="sample-b", state="delivered", catalog_spec_id="cn-east-01-A100-exclusive-1"),
         206: notification(206, "idle-sample", "site", title="训练环境持续空闲", event_type="idle",
                           state="delivered", instance_id="train-a"),
-        **{id_: notification(id_, f"legacy-{id_}", "site", title=f"历史通知 {id_}", event_type="legacy",
+        **{id_: notification(id_, f"notice-{id_}", "site", title=f"历史通知 {id_}", event_type="other",
                              project_id=None, state="delivered") for id_ in range(120, 140)},
     }
     action_watches = {
-        watch_id: {"id": watch_id, "project_id": "sample-b", "name": name, "spec": spec,
-                   "available": True, "success_at": now() - 10, "error": None, "history": []}
-        for watch_id, name, spec in [
-            ("sample-stock-watch", "已通知的 A100 规格", SPEC),
-            ("sample-other-watch", "另一个 A100 规格", SPEC | {"gpu": 4, "cpu": 32, "memory_gb": 128}),
+        watch_id: watch_record(watch_id, "sample-b", name, key, catalog_specs(CATALOG)[key], available=True)
+        for watch_id, name, key in [
+            ("sample-stock-watch", "已通知的 A100 规格", "cn-east-01-A100-exclusive-0"),
+            ("sample-other-watch", "另一个 A100 规格", "cn-east-01-A100-exclusive-2"),
         ]
     }
 
@@ -511,8 +600,12 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             return self.send_json({}, cookie="fixture_auth=no")
         if not authenticated or scenario == "expired":
             return self.send_json({"detail": "模拟会话已过期"}, 401)
+        if path == "/mcp" or path.startswith("/mcp/keys"):
+            return self.handle_mcp(path, body)
+        if path in {"/images", "/instance-create-options"}:
+            return self.handle_instance_creation(path, parameters, body)
         if scenario == "instance-create" and (
-            path in {"/images", "/instance-create-options", "/instance-quotes", "/instance-purchase-requests/preview",
+            path in {"/instance-quotes", "/instance-purchase-requests/preview",
                      "/instance-purchase-requests"} or path.startswith("/instance-quotes/")
             or path == "/instances" and self.command == "POST"
             or path.startswith("/runs/") and path.rsplit("/", 1)[-1] in self.creation_runs
@@ -534,20 +627,22 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             return self.handle_action(project, scenario, body)
         if path == "/runs" and "instance_id" in parameters:
             return self.handle_instance_runs(project, scenario, parameters["instance_id"][0])
-        if path == "/runs" and scenario == "instance-create":
-            return self.send_json([run for run in self.creation_runs.values() if run["project_id"] == project])
         if path == "/settings":
             if self.command == "PATCH":
                 if scenario == "settings-error":
                     return self.send_json({"detail": "模拟设置暂时无法保存"}, 422)
                 self.settings_changes.update(body)
-            return self.send_json(SETTINGS | self.settings_changes | {
-                "read_only": scenario == "detail-readonly",
-                "restore_gate": scenario in {"detail-restore", "actionable-recovery"},
-                "recovery": [{"backup_at": now() - 3600, "restored_at": now() - 600, "reviewed_at": None}]
-                if scenario == "actionable-recovery" else [],
-                "status": system_status(scenario),
-            })
+            return self.send_json(self.settings(scenario))
+        if path == "/settings/feishu" and self.command == "PUT":
+            mode = body.get("mode")
+            if mode == "app":
+                data = {key: body[key] for key in ("app_id", "receive_id_type", "receive_id")}
+            elif mode == "webhook":
+                data = {"signing_configured": bool(body.get("signing_secret")), "keyword": body.get("keyword", "")}
+            else:
+                return self.send_json({"detail": "请选择飞书机器人类型"}, 422)
+            self.settings_changes["feishu"] = {"mode": mode} | data
+            return self.send_json(self.settings(scenario))
         if path == "/notifications" or path.startswith("/notifications/"):
             return self.handle_notifications(path, scenario, parameters, body)
         if any(path == prefix or path.startswith(prefix + "/") for prefix in ("/tasks", "/runs")):
@@ -559,6 +654,10 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             return self.send_json(inventory_overview(listings, parameters.get("include_spot") == ["true"]))
         if path == "/dashboard/availability":
             return self.send_json(pool_trends(parameters, scenario))
+        if path == "/dashboard/usage":
+            return self.send_json(sample_usage(parameters.get("range", ["7d"])[0]))
+        if path in {"/dashboard/costs", "/dashboard/costs/details", "/dashboard/costs/orders", "/dashboard/costs/storage"}:
+            return self.send_json(sample_costs(path, parameters.get("basis", ["order_date"])[0]))
         if path == "/locations":
             if scenario == "instance-create":
                 return self.send_json(snapshot(CREATE_LOCATIONS))
@@ -572,6 +671,39 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             return self.handle_refresh(path, scenario, body)
         return self.send_json({"detail": "模拟接口未配置"}, 404)
 
+    def settings(self, scenario):
+        data = SETTINGS | self.settings_changes | {
+            "read_only": scenario == "detail-readonly",
+            "restore_gate": scenario in {"detail-restore", "actionable-recovery"},
+            "recovery": [{"backup_at": now() - 3600, "restored_at": now() - 600, "reviewed_at": None}]
+            if scenario == "actionable-recovery" else [],
+            "status": system_status(scenario),
+        }
+        if scenario == "settings-no-feishu" and "feishu" not in self.settings_changes:
+            data.update(feishu=None, channels=CHANNELS | {"feishu": False})
+        return data
+
+    def handle_mcp(self, path, body):
+        if path == "/mcp":
+            return self.send_json({"url": "https://mcp.example.invalid/mcp", "local_url": "http://127.0.0.1:18081/mcp", "healthy": True})
+        if self.command == "GET":
+            return self.send_json(list(self.mcp_keys.values()))
+        segments = path.split("/")
+        key_id = segments[3] if len(segments) > 3 else f"sample-key-{next(self.sequence)}"
+        if len(segments) > 3 and key_id not in self.mcp_keys:
+            return self.send_json({"detail": "找不到测试 Key"}, 404)
+        if self.command == "DELETE":
+            self.mcp_keys[key_id]["status"] = "revoked"
+            self.send_response(204)
+            self.end_headers()
+            return None
+        if self.command == "POST":
+            days = body.get("days")
+            key = {"id": key_id, "name": body["name"], "manage": body["manage"], "ssh": body["ssh"], "status": "active",
+                   "created_at": now(), "last_used_at": None, "expires_at": now() + days * 86400 if days is not None else None}
+            self.mcp_keys[key_id] = key
+            return self.send_json({"key": key, "token": f"fixture-key-{next(self.sequence)}"}, 201 if len(segments) == 3 else 200)
+        return self.send_json({"detail": "模拟 MCP 方法不支持"}, 405)
     def handle_instance_creation(self, path, parameters, body):
         if path == "/images":
             images = {kind: snapshot([]) for kind in ("system", "app", "custom", "shared")}
@@ -579,22 +711,24 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             return self.send_json(images | {"refresh_id": None})
         if path == "/instance-create-options":
             zone = parameters.get("zone", [""])[0]
-            if (zone not in {item["zone"] for item in CREATE_LOCATIONS} or parameters.get("gpu_model") != ["5090"]
+            if (not any(row["zone"] == zone and parameters.get("gpu_model") == [row["gpu_model"]]
+                        for row in CREATE_CATALOG)
                     or parameters.get("image_id") != ["fixture-image"] or parameters.get("instance_type") != ["uhost"]):
                 return self.send_json({"detail": "模拟创建选项参数无效"}, 422)
             return self.send_json(create_options(zone))
         if path in {"/instance-quotes", "/instance-purchase-requests/preview"}:
             spec = body["spec"]
             options = create_options(spec["zone"])
-            boot = [disk for disk in spec["disks"] if disk["purpose"] == "system"]
-            data = [disk for disk in spec["disks"] if disk["purpose"] == "data"]
-            if boot != [options["system_disk"]] or any(not any(
+            data = spec["disks"]
+            if any(disk["purpose"] != "data" or not any(
                 row["type"] == disk["type"] and row["min_size_gb"] <= disk["size_gb"] <= row["max_size_gb"]
                 for row in options["data_disks"]
             ) for disk in data):
                 return self.send_json({"detail": "报价所用磁盘与模拟平台选项不符"}, 422)
             key = f"create-{next(self.sequence)}"
-            receipt = {"project_id": body["project_id"], "spec": spec, "expires_at": now() + 300}
+            receipt = {"project_id": body["project_id"],
+                       "spec": spec | {"disks": [options["system_disk"], *data], "cpu_platform": "Intel"},
+                       "expires_at": now() + 300}
             if path == "/instance-quotes":
                 receipt.update(id=key, state="ready", price="1.25", quoted_at=now(), reason=None, run_id=None)
             else:
@@ -615,14 +749,16 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             }
             if receipt.get("retry"):
                 run["next_check"] = timestamp + 30
+                run["result"]["capacity_wait_since"] = timestamp
             elif (shared := receipt["spec"].get("shared_storage", {})).get("mode") == "cfs_create":
                 run["reason"] = "模拟实例已创建，共享存储挂载尚未核实"
                 run["result"] = {"instance_id": "train-a", "storage_state": "attachment_unverified",
                                  "storage_size_gib": shared["size_gib"], "storage_quote": "6.25"}
             self.creation_runs[run["id"]] = run
-            return self.send_json(run, 202)
+            return self.send_json(run | {"state": "queued", "reason": None, "result": {}}, 202)
         key = path.rsplit("/", 1)[-1]
-        return self.send_json(self.creation_receipts[key] if path.startswith("/instance-quotes/") else self.creation_runs[key])
+        return self.send_json(self.creation_receipts[key] if path.startswith("/instance-quotes/")
+                              else self.business_run(self.creation_runs[key], "instance-create"))
 
     def handle_instance(self, path, project, scenario, parameters, body):
         _, _, instance_id, *route = path.split("/")
@@ -675,7 +811,7 @@ class FixtureHandler(SimpleHTTPRequestHandler):
     def handle_instance_runs(self, project, scenario, instance_id):
         runs = self.instance_runs.get((scenario, project, instance_id), [])
         if scenario == "actionable":
-            runs = runs + [self.with_run_status(run, scenario) for run in self.action_runs.values()
+            runs = runs + [run for run in self.action_runs.values()
                            if run["project_id"] == project and run["result"].get("instance_id") == instance_id]
         if scenario == "detail-inflight":
             return self.send_json([{
@@ -683,8 +819,8 @@ class FixtureHandler(SimpleHTTPRequestHandler):
                 "scheduled_at": now(), "deadline_at": now() + 1800, "state": "waiting",
                 "result": {"instance_id": instance_id}, "updated_at": now(),
             }])
-        return self.send_json([
-            run | {"state": "succeeded"} if run["state"] == "queued" and now() - run["updated_at"] > 2 else run
+        return self.send_json([self.business_run(
+            run | {"state": "succeeded"} if run["state"] == "queued" and now() - run["updated_at"] > 2 else run, scenario)
             for run in reversed(runs)
         ])
 
@@ -717,6 +853,7 @@ class FixtureHandler(SimpleHTTPRequestHandler):
         if time.monotonic() < ready_at:
             return response | {
                 "state": "reconciling", "phase": "review_cancel_shutdown", "reason": "正在重新核对云端预约",
+                "shutdown_reviewable": False,
             }
         outcome, reason = {
             "cancel-review-future": ("still_present", "原预约仍存在，请在实例详情核对"),
@@ -728,6 +865,7 @@ class FixtureHandler(SimpleHTTPRequestHandler):
         observed = {"still_present": original, "changed": result.get("cloud_shutdown_at")}.get(outcome)
         return response | {
             "state": "reviewed" if outcome in {"absent", "changed"} else "manual_review",
+            "shutdown_reviewable": outcome not in {"absent", "changed"},
             "phase": None, "reason": reason, "updated_at": checked_at,
             "result": result | {"shutdown_review": {
                 "checked_at": checked_at, "outcome": outcome,
@@ -737,9 +875,10 @@ class FixtureHandler(SimpleHTTPRequestHandler):
 
     def business_run(self, run, scenario):
         run = self.with_run_status(run, scenario)
-        result = run["result"]
+        result = run.get("result") or {}
         review = result.get("shutdown_review", {})
         destination = {"page": "tasks", "project_id": run["project_id"], "run_id": run["id"]}
+        detail = review.get("detail") or run.get("reason")
         if result.get("task_config_issue") and run["state"] == "manual_review":
             destination = {"page": "tasks", "project_id": run["project_id"], "task_id": run["task_id"]}
         if run.get("phase") in {"review_shutdown", "review_cancel_shutdown"} or result.get("instance_recheck_pending"):
@@ -748,13 +887,21 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             status, label, attention = "resolved", "已核对", False
         elif result.get("shutdown_outcome") == "missed":
             status, label, attention = "needs_attention", "关机结果待处理", True
+            detail = review.get("detail") or "已过预约时间，未回读确认实例关机"
+        elif result.get("storage_state") == "attachment_unverified":
+            status, label, attention = "needs_attention", "实例已运行，挂载待核实", True
         elif run["state"] == "manual_review" or run["state"] == "reconciling" and result.get("reviewable"):
             status, label, attention = "needs_attention", "待人工核对", True
+        elif run["state"] == "waiting" and result.get("capacity_wait_since") is not None:
+            status, label, attention = "in_progress", "等待资源", False
         else:
-            status, label, attention = "completed", {"queued": "已排队", "succeeded": "已完成"}.get(run["state"], run["state"]), False
+            status, label = {"queued": ("in_progress", "已排队"), "waiting": ("in_progress", "等待中"),
+                             "succeeded": ("completed", "已完成"), "failed": ("failed", "执行失败"),
+                             "reconciling": ("in_progress", "正在核对")}.get(run["state"], ("history", "结束"))
+            attention = False
         return run | {"business": {
             "status": status, "label": label, "attention": attention, "destination": destination,
-            "detail": review.get("detail") or run.get("reason"), "observed_at": review.get("checked_at", run["updated_at"]),
+            "detail": detail, "observed_at": review.get("checked_at", run["updated_at"]),
         }}
 
     def handle_tasks(self, path, project, scenario, parameters, body):
@@ -779,11 +926,15 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             self.previews[task["id"]] = (token, task["version"], definition)
             return self.send_json(task_preview(body, scheduled_at) | {"preview_token": token})
         if path == "/tasks" and method == "GET":
-            return self.send_json([task for task in tasks.values() if task["project_id"] == project])
+            view = parameters.get("view", [None])[0]
+            return self.send_json([task for task in tasks.values()
+                                   if task["project_id"] == project and (view is None or task["view"] == view)])
         fixture_runs = cancel_review_runs(scenario)
         task_runs = self.task_runs if fixture_runs is None else fixture_runs
         if scenario == "actionable":
             task_runs = task_runs | self.action_runs
+        elif scenario == "instance-create":
+            task_runs = task_runs | self.creation_runs
         if path == "/runs" and method == "GET":
             task_id = parameters.get("task_id", [None])[0]
             matching = [run for run in task_runs.values()
@@ -791,13 +942,13 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             if parameters.get("attention") == ["true"]:
                 runs = [self.business_run(run, scenario) for run in matching]
                 return self.send_json([run for run in runs if run["business"]["attention"]])
-            return self.send_json([self.with_run_status(run, scenario) for run in matching])
+            return self.send_json([self.business_run(run, scenario) for run in matching])
         if path.startswith("/runs/"):
             _, _, run_id, *route = path.split("/")
             run = task_runs.get(run_id)
             if not run:
                 run = next((row for rows in self.instance_runs.values() for row in rows if row["id"] == run_id), None)
-            if not run:
+            if not run or ("project_id" in parameters and run["project_id"] != project):
                 return self.send_json({"detail": "运行不存在"}, 404)
             if route == ["warning"] and method == "PATCH":
                 if not isinstance(body, dict) or not isinstance(body.get("dismissed"), bool):
@@ -816,18 +967,18 @@ class FixtureHandler(SimpleHTTPRequestHandler):
                     if keep_at is not None and (keep_at != evidence.get("cloud_shutdown_at") or evidence.get("outcome") != "different"):
                         return self.send_json({"detail": "请先核对当前云端预约"}, 422)
                     self.shutdown_reviews[(scenario, run_id)] = (time.monotonic() + 1, now() + 1, keep_at)
-                    return self.send_json(self.with_run_status(run, scenario), 202)
+                    return self.send_json(self.business_run(run, scenario), 202)
                 if run["kind"] == "cancel_shutdown" and (
                     current.get("phase") == "review_cancel_shutdown" or current["state"] == "reviewed"
                 ):
-                    return self.send_json(current, 202)
+                    return self.send_json(self.business_run(run, scenario), 202)
                 if run["kind"] != "cancel_shutdown" or current["state"] != "manual_review":
                     return self.send_json({"detail": "此运行无法重新核对云端预约"}, 422)
                 self.shutdown_reviews[(scenario, run_id)] = (time.monotonic() + 1, now() + 1, None)
-                return self.send_json(self.with_run_status(run, scenario), 202)
+                return self.send_json(self.business_run(run, scenario), 202)
             if route == ["recheck"] and method == "POST" and run_id == "sample-readback":
                 self.instance_rechecks[(scenario, run_id)] = (time.monotonic() + 1, now() + 1)
-                return self.send_json(self.with_run_status(run, scenario), 202)
+                return self.send_json(self.business_run(run, scenario), 202)
             if route == ["reconcile"] and method == "POST":
                 if body["action"] == "bind":
                     run.update(phase="manual_bind", state="reconciling", reason="正在回读手工指定的实例")
@@ -867,8 +1018,10 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             token = body.pop("preview_token", None)
             existing = tasks.get(task_id, {})
             same_schedule = existing.get("schedule") == body["schedule"]
-            task = body | {"id": task_id, "next_at": existing.get("next_at") if same_schedule else body["schedule"]["at"],
-                           "status": existing["status"] if same_schedule else "active", "version": existing.get("version", 0) + 1}
+            task = scheduled_task() | body | {"id": task_id,
+                "next_at": existing.get("next_at") if same_schedule else body["schedule"]["at"],
+                "status": existing["status"] if same_schedule else "active", "version": existing.get("version", 0) + 1,
+                "view": existing["view"] if same_schedule else "current"}
             if task_id == REPAIR_TASK["id"]:
                 if self.previews.get(task_id) != (token, existing["version"], body):
                     return self.send_json({"detail": "任务配置或版本已变化，请重新预览后保存"}, 422)
@@ -883,17 +1036,27 @@ class FixtureHandler(SimpleHTTPRequestHandler):
 
     def handle_inventory(self, path, project, scenario, body):
         method = self.command
+        listings = CREATE_CATALOG if scenario == "instance-create" else CATALOG
+        watches = self.watches | self.action_watches if scenario == "actionable" else self.watches
         if path == "/catalog" and method == "GET":
-            return self.send_json(snapshot(CREATE_CATALOG if scenario == "instance-create" else CATALOG))
-        if path == "/stock" and method == "GET":
-            watches = self.watches | self.action_watches if scenario == "actionable" else self.watches
+            return self.send_json(snapshot([row | {"specs": [spec | {"catalog_spec_id": catalog_spec_key(row, index)}
+                for index, spec in enumerate(row["specs"])]} for row in listings]))
+        if path in {"/stock", "/watches"} and method == "GET":
             rows = [watch for watch in watches.values() if watch["project_id"] == project]
-            return self.send_json(snapshot(rows))
-        if path == "/watches" and method == "POST":
-            watch_id = f"watch-{next(self.sequence)}"
-            watch = body | {"id": watch_id, "available": None, "success_at": None, "error": None, "history": []}
+            return self.send_json(snapshot(rows) if path == "/stock" else rows)
+        if (path == "/watches" and method == "POST") or (path.startswith("/watches/") and method == "PUT"):
+            spec_id = body.get("catalog_spec_id")
+            spec = catalog_specs(listings).get(spec_id)
+            if spec is None:
+                return self.send_json({"detail": "请选择目录中的规格"}, 422)
+            existing = next((record for record in watches.values() if record["catalog_spec_id"] == spec_id
+                             and record["project_id"] == body["project_id"]), None)
+            if existing:
+                return self.send_json(existing | {"created": False})
+            watch_id = path.rsplit("/", 1)[-1] if method == "PUT" else f"watch-{next(self.sequence)}"
+            watch = watch_record(watch_id, body["project_id"], body["name"], spec_id, spec)
             self.watches[watch_id] = watch
-            return self.send_json(watch)
+            return self.send_json(watch | {"created": method == "POST"})
         if path.startswith("/watches/") and method == "DELETE":
             self.watches.pop(path.rsplit("/", 1)[1], None)
             if scenario == "actionable":
@@ -921,11 +1084,17 @@ class FixtureHandler(SimpleHTTPRequestHandler):
                 return self.business_run(run, scenario)["business"]
             if row["event_type"] == "stock":
                 destination = {"page": "inventory", "project_id": project}
+                spec_id = payload.get("catalog_spec_id")
                 watch = self.action_watches.get(payload.get("watch_id"))
+                if watch is None and spec_id:
+                    watch = next((item for item in self.watches.values() if item["project_id"] == project
+                                  and item["catalog_spec_id"] == spec_id), None)
                 if watch:
                     destination["watch_id"] = watch["id"]
+                elif spec_id:
+                    destination["catalog_spec_id"] = spec_id
                 else:
-                    destination["spec"] = payload.get("spec", SPEC)
+                    return {"status": "history", "label": "已发现库存"}
                 return {"status": "completed", "label": "已发现库存", "observed_at": now() - 10,
                         "destination": destination}
             if row["event_type"] == "idle":

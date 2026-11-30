@@ -33,7 +33,6 @@ const note = computed(() => {
     </template>
     <template v-else>
       <strong>{{ count != null ? '剩余 ' + count + ' 张' : fallback }}</strong>
-      <small v-if="count != null && !hideReferenceNote" class="muted">暂无历史峰值</small>
     </template>
   </span>
 </template>

@@ -38,9 +38,6 @@ def initialize(conn: Connection) -> None:
         CREATE TABLE IF NOT EXISTS gpu_notice_episodes (
             event_id TEXT PRIMARY KEY, outcome TEXT NOT NULL, observed_at INTEGER NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS stock_notice_baselines (
-            watch_id TEXT PRIMARY KEY REFERENCES watches(id) ON DELETE CASCADE, available INTEGER NOT NULL
-        );
     """)
 
 

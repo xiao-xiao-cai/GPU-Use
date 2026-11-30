@@ -8,6 +8,7 @@ from pwdlib import PasswordHash
 from gpu_console import storage
 from gpu_console.adapters.compshare import CloudError
 from gpu_console.api import create_app
+from gpu_console.application.task_config import COMPUTE_FIELDS
 from gpu_console.application.tasks import InstanceActionUnavailable, TaskStore
 from gpu_console.config import Config
 from gpu_console.worker.tasks import TaskRunner
@@ -16,8 +17,10 @@ from gpu_console.worker.tasks import TaskRunner
 SYSTEM_DISK = {"purpose": "system", "type": "CLOUD_SSD", "size_gb": 100}
 SPEC = {
     "region": "cn-wlcb", "zone": "cn-wlcb-01", "gpu_model": "5090", "gpu": 1, "cpu": 16,
-    "memory_gb": 96, "cpu_platform": "Intel/Auto", "image_id": "image-1", "charge_type": "Postpay", "disks": [],
+    "memory_gb": 96, "image_id": "image-1", "charge_type": "Postpay", "disks": [],
 }
+LOCATION = {key: SPEC[key] for key in ("region", "zone")}
+COMBO = {key: SPEC[key] for key in ("gpu", "cpu", "memory_gb")}
 PREVIEW = {"project_id": "p1", "spec": SPEC, "max_price": "4.50", "window_seconds": 300}
 
 
@@ -26,7 +29,7 @@ def seed_catalog(path):
         conn.executemany("INSERT INTO snapshots(kind,scope,data,success_at) VALUES(?,'',?,?)", [
             ("projects", json.dumps([{"id": "p1"}]), storage.now()),
             ("catalog", json.dumps([{
-                **{key: SPEC[key] for key in ("region", "zone", "gpu_model")}, "instance_type": "uhost",
+                **LOCATION, "gpu_model": SPEC["gpu_model"], "instance_type": "uhost", "specs": [COMBO],
                 "disks": [{"purpose": "system", "type": "CLOUD_SSD", "min_size_gb": 100, "max_size_gb": 100}],
             }]), storage.now()),
         ])
@@ -133,7 +136,8 @@ def test_shortage_known_rejection_and_success_send_at_most_one_order(runtime):
     pending = tick_due(store, clock, cloud, run_id)
     assert pending["state"] == "reconciling"
     assert [item["state"] for item in pending["operations"]] == ["rejected", "accepted"]
-    cloud.items = [{"id": "created-1", "project_id": "p1", "state": "Running", "gpu_mode": "with_gpu", **SPEC}]
+    cloud.items = [SPEC | {"id": "created-1", "project_id": "p1", "state": "Running", "gpu_mode": "with_gpu",
+                           "disks": [SYSTEM_DISK]}]
     success = tick_due(store, clock, cloud, run_id)
     assert success["state"] == "succeeded" and success["purchase_attempts"] == 2
     tick_due(store, clock, cloud, run_id)
@@ -219,32 +223,39 @@ def test_second_preview_for_same_active_spec_cannot_create_another_run(runtime):
         store.submit_purchase_retry(preview["preview_id"], "second-request")
 
 
-def test_stock_from_template_uses_each_zone_resolved_disks(runtime, monkeypatch):
+def test_stock_from_template_uses_each_zone_catalog_evidence(runtime, monkeypatch):
+    from capacity_fixtures import record_capacity
+
     store, clock, cloud = runtime
-    other_disk = SYSTEM_DISK | {"size_gb": 50}
-    zones = [
-        {"region": SPEC["region"], "zone": SPEC["zone"], "resolved_disks": [SYSTEM_DISK]},
-        {"region": "r2", "zone": "z2", "resolved_disks": [other_disk], "shared_storage": {"mode": "us3"}},
-    ]
+    other = {"region": "r2", "zone": "z2"}
+    zones = [LOCATION, other]
+    config = {key: SPEC[key] for key in (*COMPUTE_FIELDS, "image_id")} | {
+        "charge_type": "Day", "quantity": 1, "zones": zones,
+        "zone_storage": [LOCATION | {"disks": [SYSTEM_DISK]}, other | {"disks": [SYSTEM_DISK | {"size_gb": 50}]}],
+    }
     with storage.connect(store.path) as conn:
         conn.execute("INSERT INTO templates VALUES ('template','p1','template',?,1)", (
-            json.dumps(SPEC | {"zones": zones, "disks": [SYSTEM_DISK]}),
+            json.dumps(config),
         ))
-    calls = []
+        conn.execute("UPDATE snapshots SET data=? WHERE kind='catalog'", (json.dumps([
+            zone | {"gpu_model": SPEC["gpu_model"], "instance_type": "uhost", "specs": [COMBO]} for zone in zones
+        ]),))
+        for index, zone in enumerate(zones):
+            record_capacity(conn, "p1", (zone["region"], zone["zone"], SPEC["gpu_model"], "uhost"),
+                            {tuple(COMBO.values()): bool(index)}, clock.time)
 
-    def capacity(spec):
-        calls.append(spec)
-        return False
+    def capacity(_spec):
+        pytest.fail("库存通知应复用已记录的规格检查")
 
     monkeypatch.setattr(cloud, "capacity", capacity)
     task = store.create_task({
         "project_id": "p1", "kind": "stock", "name": "stock", "schedule": {"type": "once", "at": clock.time},
-        "template_id": "template", "config": {"cpu_platform": SPEC["cpu_platform"]},
+        "template_id": "template", "config": {},
     })
     TaskRunner(store, cloud).tick()
-    assert store.list_runs(task_id=task["id"])[0]["state"] == "waiting"
-    assert [(item["zone"], item["disks"]) for item in calls] == [(SPEC["zone"], [SYSTEM_DISK]), ("z2", [other_disk])]
-    assert all("shared_storage" not in item for item in calls)
+    [run] = store.list_runs(task_id=task["id"])
+    assert run["state"] == "succeeded" and run["result"]["zone"] == other["zone"]
+    assert run["snapshot"]["config"] == {key: SPEC[key] for key in COMPUTE_FIELDS} | {"zones": zones}
 
 
 def test_preview_expiry_and_single_attempt_mode(runtime):

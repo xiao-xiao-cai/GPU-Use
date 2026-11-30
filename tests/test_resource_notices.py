@@ -109,7 +109,9 @@ def test_watch_notice_ignores_initial_available_and_unknown_data(tmp_path, monke
              "gpu": 2, "cpu": 16, "memory_gb": 64, "instance_type": "uhost"}
     with storage.connect(collector.path) as conn:
         conn.execute("INSERT INTO snapshots VALUES ('catalog','',?,1000,NULL)", (json.dumps([combo | {"specs": [combo]}]),))
-        conn.execute("INSERT INTO watches VALUES (?,?,?,?)", ("watch", PROJECT, "4090", json.dumps(combo)))
+        conn.execute("INSERT INTO watches VALUES (?,?,?,?)", (
+            "watch", PROJECT, "4090", json.dumps(combo | {"catalog_spec_id": watches.catalog_spec_id(combo)}),
+        ))
         watches.sync_bindings(conn)
     enable(collector.path, "watch_stock")
 

@@ -69,12 +69,12 @@ function detailLink(page: 'instances' | 'tasks', id: string) {
     <ElEmpty description="选择项目后可查看用量。" :image-size="64" />
   </section>
   <div v-else class="usage-layout metric-container">
-    <section class="panel usage-controls" aria-label="用量筛选">
+    <section class="panel data-toolbar usage-controls" aria-label="用量筛选">
       <div role="group" class="range-controls" aria-label="用量统计范围">
         <ElButton v-for="item in ranges" :key="item.id" :type="range === item.id ? 'primary' : 'default'"
           size="small" :aria-pressed="range === item.id" @click="emit('changeRange', item.id)">{{ item.name }}</ElButton>
       </div>
-      <div class="refresh-controls">
+      <div class="data-toolbar-actions">
         <small v-if="data" class="muted">统计至 {{ timeLabel(data.as_of) }}</small>
         <ElButton size="small" :loading="loading" @click="refresh">刷新</ElButton>
       </div>
@@ -102,16 +102,14 @@ function detailLink(page: 'instances' | 'tasks', id: string) {
 
       <section class="panel" aria-labelledby="dashboard-usage-trend">
         <h2 id="dashboard-usage-trend">每日用量</h2>
-        <p v-if="data.recording_since" class="muted">
-          开始记录 {{ timeLabel(data.recording_since) }}。采集断档保留为空，已观测卡时按有效区间累计。
-        </p>
         <div v-if="hasUsage" class="usage-legend" aria-hidden="true">
           <span>GPU·小时</span><span>平均利用率</span>
         </div>
         <DashboardChart v-if="hasUsage" :option="trend" description="每日 GPU·小时柱状图和平均 GPU 利用率折线图。逐日数据见图表下方。" />
         <ElEmpty v-else description="所选范围暂无可用的用量记录。" :image-size="64" />
-        <details v-if="data.days.length">
+        <details v-if="data.days.length" class="disclosure">
           <summary>查看每日数据与采集覆盖率</summary>
+          <p v-if="data.recording_since" class="status-line">记录起始 {{ timeLabel(data.recording_since) }}（北京时间）。仅累计有观测的时段。</p>
           <div class="data-table-scroll usage-table-scroll" tabindex="0" role="region" aria-label="每日用量与采集覆盖率">
             <table class="usage-table" aria-label="每日用量数据">
               <thead><tr><th scope="col">日期</th><th scope="col">GPU·小时</th><th scope="col">平均利用率</th><th scope="col">采集覆盖率</th></tr></thead>
@@ -164,7 +162,7 @@ function detailLink(page: 'instances' | 'tasks', id: string) {
             <div><dt>等待后开机成功</dt><dd>{{ data.automation.capacity_completed }}</dd></div>
             <div><dt>成功平均等待</dt><dd>{{ durationLabel(data.automation.average_wait_seconds) }}</dd></div>
           </dl>
-          <details v-if="data.automation.recent.length">
+          <details v-if="data.automation.recent.length" class="disclosure">
             <summary>查看近期回执</summary>
             <ul class="row-list">
               <li v-for="receipt in data.automation.recent" :key="receipt.run_id">
@@ -184,8 +182,7 @@ function detailLink(page: 'instances' | 'tasks', id: string) {
 
 <style scoped>
 .usage-layout, .usage-detail { display: grid; gap: 12px; min-width: 0; }
-.usage-controls, .range-controls, .refresh-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.usage-controls { justify-content: space-between; }
+.range-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .range-controls .el-button + .el-button { margin: 0; }
 .refresh-controls { margin-top: 0; }
 .usage-summary { gap: 12px; margin: 0; }

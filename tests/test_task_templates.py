@@ -3,12 +3,16 @@ import json
 import pytest
 
 from gpu_console import storage
+from gpu_console.api.resources import template_definition
+from gpu_console.application.task_config import PURCHASE_FIELDS
+from gpu_console.application.tasks import insert_run, task_snapshot
 from test_task_runner import acquire, runtime
 
 
 def template(db, *, version=1, charge_type="Postpay", quantity=None, gpu=1):
-    config = acquire(charge_type=charge_type, quantity=quantity, gpu=gpu)["config"]
+    source = acquire(charge_type=charge_type, quantity=quantity, gpu=gpu)["config"]
     with storage.connect(db.path) as conn:
+        config = template_definition(conn, "p1", {key: source[key] for key in PURCHASE_FIELDS if key in source})
         conn.execute(
             """INSERT INTO templates(id,project_id,name,config,version) VALUES ('template-1','p1','单卡',?,?)
                ON CONFLICT(id) DO UPDATE SET config=excluded.config,version=excluded.version""",
@@ -68,8 +72,7 @@ def test_billing_change_cannot_reinterpret_saved_budget(runtime):
     assert confirmed["snapshot"]["config"]["charge_type"] == "Day"
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_only_previewed_repair_resolves_blocked_trigger_without_rescheduling(runtime, legacy):
+def test_only_previewed_repair_resolves_blocked_trigger_without_rescheduling(runtime):
     db, cloud, clock, runner = runtime
     template(db)
     task = db.create_task(task_body())
@@ -77,9 +80,7 @@ def test_only_previewed_repair_resolves_blocked_trigger_without_rescheduling(run
     runner.tick()
     [blocked] = db.list_runs(project_id="p1", attention=True)
     assert blocked["business"]["destination"]["task_id"] == task["id"]
-    if legacy:
-        with storage.connect(db.path) as conn:
-            conn.execute("UPDATE task_runs SET result='{}' WHERE id=?", (blocked["id"],))
+    assert blocked["result"]["task_config_issue"] is True
     completed = db.get_task(task["id"])
     assert completed["status"] == "completed" and completed["next_at"] is None
     clock.advance(3600)
@@ -105,6 +106,20 @@ def test_only_previewed_repair_resolves_blocked_trigger_without_rescheduling(run
     assert [run["id"] for run in db.list_runs(task_id=task["id"])] == [blocked["id"]]
 
 
+def test_saving_template_task_requires_config_issue_evidence_to_resolve_review(runtime):
+    db, _, clock, _ = runtime
+    template(db)
+    body = task_body()
+    task = db.create_task(body)
+    with storage.connect(db.path) as conn:
+        review = insert_run(conn, task_snapshot(task), clock.now, clock.now, state="manual_review")
+    preview = db.preview(body | {"task_id": task["id"], "task_version": task["version"]})
+    db.update_task(task["id"], body | {"preview_token": preview["preview_token"]})
+    pending = db.get_run(review["id"])
+    assert pending["state"] == "manual_review"
+    assert pending["business"]["destination"] == {"page": "tasks", "project_id": "p1", "run_id": pending["id"]}
+
+
 def test_template_cannot_be_read_outside_project(runtime):
     db, _, _, _ = runtime
     template(db)
@@ -112,16 +127,14 @@ def test_template_cannot_be_read_outside_project(runtime):
         db.create_task(task_body(project_id="p2"))
 
 
-def test_legacy_purchase_uses_original_cpu_until_previewed_edit(runtime):
+def test_task_input_requires_current_purchase_configuration(runtime):
     db, _, _, _ = runtime
-    legacy = acquire(cpu_platform="Intel/Auto")
-    task = db.create_task(legacy)
-    run = db.trigger_task(task["id"], "legacy-locked")
-    assert run["snapshot"]["config"]["cpu_platform"] == "Intel/Auto"
-    edit = legacy | {"config": {key: value for key, value in legacy["config"].items() if key != "cpu_platform"}}
-    with pytest.raises(ValueError, match="重新预览"):
-        db.update_task(task["id"], edit)
-    preview = db.preview(edit | {"task_id": task["id"], "task_version": task["version"]})
-    saved = db.update_task(task["id"], edit | {"preview_token": preview["preview_token"]})
-    assert saved["config"]["cpu_auto"] and saved["config"]["cpu_platform"] == "Auto"
-    assert db.get_run(run["id"])["snapshot"]["config"]["cpu_platform"] == "Intel/Auto"
+    with pytest.raises(ValueError, match="cpu_platform"):
+        db.create_task(acquire(cpu_platform="Intel/Auto"))
+    with pytest.raises(ValueError, match="每个所选可用区"):
+        db.create_task(acquire(zone_storage=[]))
+    task = db.create_task(acquire())
+    run = db.trigger_task(task["id"], "automatic-platform")
+    assert run["snapshot"]["config"]["zone_storage"] == task["config"]["zone_storage"]
+    assert all(zone["disks"][0]["purpose"] == "system" for zone in task["config"]["zone_storage"])
+    assert {"cpu_platform", "disks", "shared_storage"}.isdisjoint(task["config"])

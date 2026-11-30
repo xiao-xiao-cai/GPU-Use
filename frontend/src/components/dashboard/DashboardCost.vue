@@ -92,7 +92,7 @@ function isOpen(event: Event) {
     <ElEmpty description="选择项目后可查看成本与占卡。" :image-size="64" />
   </section>
   <div v-else class="cost-layout">
-    <section class="panel cost-controls" aria-label="成本统计筛选">
+    <section class="panel data-toolbar cost-controls" aria-label="成本统计筛选">
       <div class="cost-buttons" aria-label="统计范围" role="group">
         <ElButton v-for="item in ranges" :key="item.id" :type="range === item.id ? 'primary' : 'default'"
           :aria-pressed="range === item.id" size="small" @click="emit('changeRange', item.id)">{{ item.label }}</ElButton>
@@ -102,17 +102,17 @@ function isOpen(event: Event) {
           :aria-pressed="basis === item.id" size="small" @click="basis = item.id">{{ item.label }}</ElButton>
         <MetricHelp label="账单归集方式" :content="help.basis" />
       </div>
-      <ElButton size="small" :loading="loading" @click="refreshView">刷新</ElButton>
+      <div class="data-toolbar-actions"><ElButton size="small" :loading="loading" @click="refreshView">刷新</ElButton></div>
     </section>
     <ElAlert v-if="fault" title="成本数据读取失败" :description="fault" type="error" show-icon :closable="false" />
     <ElSkeleton v-if="loading && !data" :rows="4" animated />
 
     <template v-if="data && coverage">
       <section class="panel metric-container">
-        <h2>{{ basis === 'service_period' ? '服务期分摊' : '平台已支付账单' }}</h2>
+        <h2>费用概览</h2>
         <dl class="cost-totals cost-headline">
           <div>
-            <dt>现金实付合计<MetricHelp label="现金实付合计" :content="help.cash" /></dt>
+            <dt>{{ basis === 'service_period' ? '服务期分摊实付' : '现金实付合计' }}<MetricHelp label="现金实付合计" :content="help.cash" /></dt>
             <dd>{{ range === 'today' && !data.billing.totals.order_count ? '暂无已入账订单' : billMoneyLabel(data.billing.totals.cash_cny) }}</dd>
           </div>
           <div>
@@ -133,56 +133,52 @@ function isOpen(event: Event) {
             </dd>
           </div>
         </dl>
-        <dl class="cost-totals metric-grid metric-grid--five">
-          <div v-for="category in categories" :key="category">
-            <dt>
-              {{ billingLabels[category] }}
-              <MetricHelp v-if="category === 'compute' || category === 'storage'"
-                :label="billingLabels[category] + '实付'" :content="help[category]" />
-            </dt>
-            <dd>{{ billMoneyLabel(data.billing.totals.by_category[category].cash_cny) }}</dd>
-          </div>
-        </dl>
-        <p class="muted">
-          订单金额 {{ billMoneyLabel(data.billing.totals.order_amount_cny) }} ·
-          赠送余额抵扣 {{ billMoneyLabel(data.billing.totals.free_credit_cny) }} ·
-          代金券抵扣 {{ billMoneyLabel(data.billing.totals.coupon_cny) }}
-          <template v-if="!instanceId && data.billing.project_only.order_count">
-            · 仅归项目 {{ billMoneyLabel(data.billing.project_only.cash_cny) }}
-          </template>
+        <p class="status-line" :data-stale="coverage.status !== 'ready'" role="status">
+          <template v-if="coverage.status === 'pending'">等待账单同步</template>
+          <template v-else-if="coverage.status === 'partial'">账单覆盖不完整</template>
+          <template v-else>{{ coverage.open_cycle }} 账期持续入账</template>
+          <template v-if="data.billing.totals.review_order_count"> · {{ data.billing.totals.review_order_count }} 笔待核对</template>
+          <template v-if="coverage.synced_at"> · 同步于 {{ timeLabel(coverage.synced_at) }}</template>
         </p>
-        <div class="muted" role="status">
-          <p>
-            <template v-if="coverage.synced_at">账单同步 {{ timeLabel(coverage.synced_at) }} · </template>
-            <template v-if="data.billing.project_latest_order_at">项目最新订单 {{ timeLabel(data.billing.project_latest_order_at) }} · </template>
-            <template v-if="coverage.status === 'pending'">等待账单同步</template>
-            <template v-else-if="coverage.status === 'partial'">账单覆盖不完整</template>
-            <template v-else>{{ coverage.open_cycle }} 账期持续入账</template>
-            <template v-if="data.billing.totals.review_order_count">
-              · {{ data.billing.totals.review_order_count }} 笔金额或日期待核对
+        <p v-if="coverage.failed_cycles.length" class="status-line" data-stale="true" role="status">
+          {{ coverage.failed_cycles.map(item => item.cycle + ' ' + item.error).join('；') }}
+        </p>
+        <details class="disclosure">
+          <summary>分类实付与抵扣</summary>
+          <dl class="cost-totals metric-grid metric-grid--five">
+            <div v-for="category in categories" :key="category">
+              <dt>
+                {{ billingLabels[category] }}
+                <MetricHelp v-if="category === 'compute' || category === 'storage'"
+                  :label="billingLabels[category] + '实付'" :content="help[category]" />
+              </dt>
+              <dd>{{ billMoneyLabel(data.billing.totals.by_category[category].cash_cny) }}</dd>
+            </div>
+          </dl>
+          <p class="status-line">
+            订单金额 {{ billMoneyLabel(data.billing.totals.order_amount_cny) }} ·
+            赠送余额抵扣 {{ billMoneyLabel(data.billing.totals.free_credit_cny) }} ·
+            代金券抵扣 {{ billMoneyLabel(data.billing.totals.coupon_cny) }}
+            <template v-if="!instanceId && data.billing.project_only.order_count">
+              · 仅归项目 {{ billMoneyLabel(data.billing.project_only.cash_cny) }}
             </template>
           </p>
-          <p v-if="coverage.pending_cycles.length">待同步账期 {{ coverage.pending_cycles.join('、') }}</p>
-          <p v-if="coverage.failed_cycles.length">
-            {{ coverage.failed_cycles.map(item => item.cycle + ' ' + item.error).join('；') }}
-          </p>
-          <p v-if="basis === 'service_period'">
-            账期回填自 {{ coverage.expected_since_cycle }} 起，较早订单的服务期可能未覆盖。
-          </p>
-          <p v-if="estimate && (estimate.compute_data_through || estimate.storage_data_through)">
-            今日估算采样截至 · 算力 {{ timeLabel(estimate.compute_data_through) }} · 独立存储 {{ timeLabel(estimate.storage_data_through) }}
-            <template v-if="Number(estimate.project_only_storage_cny)">
-              · 仅归项目 {{ moneyLabel(estimate.project_only_storage_cny) }}
-            </template>
-          </p>
-        </div>
+        </details>
+        <details class="disclosure">
+          <summary>账单覆盖与采样</summary>
+          <dl class="cost-evidence status-line">
+            <div v-if="data.billing.project_latest_order_at"><dt>项目最新订单</dt><dd>{{ timeLabel(data.billing.project_latest_order_at) }}</dd></div>
+            <div v-if="coverage.pending_cycles.length"><dt>待同步账期</dt><dd>{{ coverage.pending_cycles.join('、') }}</dd></div>
+            <div v-if="basis === 'service_period'"><dt>服务期覆盖</dt><dd>账期自 {{ coverage.expected_since_cycle }} 起，较早订单可能未覆盖。</dd></div>
+            <div v-if="estimate && (estimate.compute_data_through || estimate.storage_data_through)">
+              <dt>今日估算采样截至</dt>
+              <dd>算力 {{ timeLabel(estimate.compute_data_through) }} · 独立存储 {{ timeLabel(estimate.storage_data_through) }}</dd>
+            </div>
+            <div v-if="estimate && Number(estimate.project_only_storage_cny)"><dt>仅归项目存储估算</dt><dd>{{ moneyLabel(estimate.project_only_storage_cny) }}</dd></div>
+          </dl>
+        </details>
       </section>
     </template>
-
-    <DashboardBillOrders :project-id="projectId" :instance-id="instanceId" :range="range" :basis="basis"
-      :instance-names="instanceNames" />
-    <DashboardStorageCost :project-id="projectId" :instance-id="instanceId" :range="range" :basis="basis"
-      :instance-names="instanceNames" :initially-open="storageOpen" />
 
     <template v-if="data">
       <section class="panel metric-container">
@@ -239,7 +235,7 @@ function isOpen(event: Event) {
           <template v-else>所选范围暂无能与 GPU 占用时段匹配的算力账单。</template>
           <MetricHelp label="账单与监控覆盖" :content="help.coverage" />
         </p>
-        <details>
+        <details class="disclosure">
           <summary>每日费用与占卡</summary>
           <div class="data-table-scroll daily-cost-table" tabindex="0" role="region" aria-label="每日费用与占卡">
             <table>
@@ -277,7 +273,7 @@ function isOpen(event: Event) {
             </table>
           </div>
         </details>
-        <details v-if="!instanceId && data.instances.length">
+        <details v-if="!instanceId && data.instances.length" class="disclosure">
           <summary>实例费用与占卡</summary>
           <div class="data-table-scroll daily-cost-table" tabindex="0" role="region" aria-label="实例费用与占卡">
             <table>
@@ -351,6 +347,12 @@ function isOpen(event: Event) {
       </section>
     </template>
 
+    <div class="cost-breakdown">
+      <DashboardBillOrders :project-id="projectId" :instance-id="instanceId" :range="range" :basis="basis"
+        :instance-names="instanceNames" />
+      <DashboardStorageCost :project-id="projectId" :instance-id="instanceId" :range="range" :basis="basis"
+        :instance-names="instanceNames" :initially-open="storageOpen" />
+    </div>
     <RentalPlanner v-if="!instanceId" :project-id="projectId" />
   </div>
 </template>
@@ -359,8 +361,14 @@ function isOpen(event: Event) {
 .cost-layout { display: grid; gap: 12px; min-width: 0; }
 .cost-controls, .cost-buttons { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .cost-controls { gap: 12px; }
-.cost-controls > * + *, .cost-buttons .el-button + .el-button { margin: 0; }
+.cost-controls > :not(.data-toolbar-actions), .cost-buttons .el-button + .el-button { margin: 0; }
+.cost-controls .data-toolbar-actions { margin-block-start: 0; }
 .cost-headline { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 12px; }
+.cost-headline > div { padding: 12px; border: 1px solid var(--line); border-radius: .35rem; background: #f7faf9; }
+.cost-breakdown, .cost-evidence { display: grid; gap: 8px; }
+.cost-evidence { margin: 0; }
+.cost-evidence > div { display: grid; grid-template-columns: minmax(105px, auto) minmax(0, 1fr); gap: 8px; }
+.cost-evidence dd { margin: 0; overflow-wrap: anywhere; }
 .cost-totals dt { color: var(--muted); }
 .cost-totals dd { margin: 4px 0 0; font-size: 1.25rem; font-weight: 650; }
 .cost-detail { margin-top: 12px; }

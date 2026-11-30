@@ -136,8 +136,8 @@ def test_account_scoped_image_refresh_tracks_each_kind_and_preserves_failed_cach
         assert get()["refresh_id"] is None
 
 
-def test_upgrade_requeues_existing_image_sources_once_and_retains_receipts(tmp_path, monkeypatch):
-    path = tmp_path / "upgrade.sqlite"
+def test_restart_preserves_image_cache_schedules_and_receipts(tmp_path, monkeypatch):
+    path = tmp_path / "console.sqlite3"
     now = [1000]
     monkeypatch.setattr(storage, "now", lambda: now[0])
     storage.initialize(path)
@@ -146,7 +146,6 @@ def test_upgrade_requeues_existing_image_sources_once_and_retains_receipts(tmp_p
     cached_image = {"id": "old-image", "name": "Ubuntu", "kind": "system"}
 
     with storage.connect(path) as conn, storage.transaction(conn):
-        conn.execute("DELETE FROM image_catalog_migrations")
         conn.executemany("INSERT INTO image_sources VALUES (?,?,?,NULL)",
                          [(cached_scope, kind, now[0] + IMAGE_INTERVAL) for kind in IMAGE_KINDS])
         conn.execute("INSERT INTO snapshots VALUES ('images',?,?,?,NULL)",
@@ -158,21 +157,11 @@ def test_upgrade_requeues_existing_image_sources_once_and_retains_receipts(tmp_p
     now[0] += 1
     storage.initialize(path)
     with storage.connect(path) as conn:
-        upgraded = catalog.image_snapshots(conn, PROJECT, REGION, ZONE)
-        assert upgraded["system"]["data"] == [cached_image]
-        new_receipt = upgraded["refresh_id"]
-        assert new_receipt and new_receipt != existing_receipt
-        assert len(refresh.get(conn, new_receipt)["outcomes"]) == len(IMAGE_KINDS)
+        cached = catalog.image_snapshots(conn, PROJECT, REGION, ZONE)
+        assert cached["system"]["data"] == [cached_image]
+        assert cached["refresh_id"] is None
         assert catalog.image_snapshots(conn, OTHER_PROJECT, REGION, ZONE)["refresh_id"] == existing_receipt
         prior = refresh.get(conn, existing_receipt)
         assert sum(outcome["finished_at"] is not None for outcome in prior["outcomes"]) == 1
-        assert conn.execute("SELECT next_at FROM image_sources WHERE scope=? AND kind='system'", (pending_scope,)).fetchone()[0] == now[0]
-        next_sync = now[0] + IMAGE_INTERVAL
-        conn.execute("UPDATE image_sources SET next_at=? WHERE scope=? AND kind='system'", (next_sync, pending_scope))
-
-    now[0] += 1
-    storage.initialize(path)
-    with storage.connect(path) as conn:
-        assert catalog.image_snapshots(conn, PROJECT, REGION, ZONE)["refresh_id"] == new_receipt
-        assert catalog.image_snapshots(conn, OTHER_PROJECT, REGION, ZONE)["refresh_id"] == existing_receipt
-        assert conn.execute("SELECT next_at FROM image_sources WHERE scope=? AND kind='system'", (pending_scope,)).fetchone()[0] == next_sync
+        due = dict(conn.execute("SELECT scope,next_at FROM image_sources WHERE kind='system'"))
+        assert due == {cached_scope: 1000 + IMAGE_INTERVAL, pending_scope: 1000 + IMAGE_INTERVAL}

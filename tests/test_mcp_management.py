@@ -58,8 +58,7 @@ def schedule():
 
 def machine_spec():
     return {"gpu_model": "A100", "gpu": 1, "cpu": 8, "memory_gb": 32, "image_id": "fake-image",
-            "charge_type": "Postpay", "cpu_platform": "Auto",
-            "disks": [{"purpose": "system", "type": "CLOUD_SSD", "size_gb": 60}]}
+            "charge_type": "Postpay"}
 
 
 def test_task_version_scope_replays_and_archive_history(mcp):
@@ -110,7 +109,8 @@ def test_mcp_task_trash_restore_and_purge_preserve_idempotency(mcp):
 
 def test_purchase_and_template_previews_bind_configuration_and_affected_tasks(mcp):
     call, _ = mcp
-    base = machine_spec() | {"zones": [{"region": "r1", "zone": "z1"}]}
+    zone = {"region": "r1", "zone": "z1"}
+    base = machine_spec() | {"zones": [zone], "zone_storage": [zone | {"disks": []}]}
     template = call("create_template", project_id=PROJECT,
                     definition={"name": "base", "config": base}, request_id="template-create")
     buy = {"name": "acquire with cap", "kind": "acquire", "schedule": schedule(), "template_id": template["id"],

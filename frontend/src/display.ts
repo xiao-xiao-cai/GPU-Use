@@ -46,6 +46,44 @@ export function awaitingInstanceReview(run: Run) {
       .includes(run.phase ?? '')
 }
 
+const runLabels: Record<string, string> = {
+  queued: '已排队', waiting: '等待中', reconciling: '正在核对', manual_review: '待人工核对',
+  succeeded: '已完成', reviewed: '已核对', failed: '执行失败', expired: '窗口已结束',
+  canceled: '已取消', missed: '已错过执行',
+}
+
+type RunSummary = Pick<Run, 'state' | 'business' | 'reason'>
+
+export function runStatus(run: RunSummary) {
+  return run.business?.label ?? runLabels[run.state] ?? '状态待核实'
+}
+
+export function runDetail(run: RunSummary) {
+  const detail = run.business ? run.business.detail : run.reason
+  return detail && detail !== runStatus(run) ? detail : ''
+}
+
+export function runTagType(run: RunSummary) {
+  const status = run.business?.status
+  if (status === 'needs_attention' || status === 'unknown') return 'warning'
+  if (status === 'completed' || status === 'resolved') return 'success'
+  if (status === 'failed') return 'danger'
+  if (status === 'history') return 'info'
+  if (status === 'in_progress') return run.state === 'reconciling' ? 'warning' : 'info'
+  if (run.state === 'succeeded' || run.state === 'reviewed') return 'success'
+  if (run.state === 'failed') return 'danger'
+  return ['reconciling', 'manual_review'].includes(run.state) ? 'warning' : 'info'
+}
+
+export function runAlertType(run: RunSummary) {
+  const type = runTagType(run)
+  return type === 'danger' ? 'error' : type
+}
+
+export function poolName(pool: string | null | undefined) {
+  return pool === 'spot' ? '抢占池' : '普通池'
+}
+
 export const instanceLabels: Record<string, string> = {
   Running: '运行中',
   Stopped: '已关机',

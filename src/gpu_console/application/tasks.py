@@ -7,23 +7,27 @@ from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 from time import time
-from typing import Callable, Literal
+from typing import Callable, Literal, NotRequired, TypedDict
 
 from gpu_console import storage
 from gpu_console.application import feishu_notices, instance_quotes
 from gpu_console.storage import cardless, catalog, instance_history
 from gpu_console.application.purchase_options import (
-    normalize_purchase_config, normalize_purchase_spec, platform_candidates, verify_purchase_spec,
+    normalize_purchase_config, normalize_purchase_spec, platform_candidates, purchase_specs, verify_purchase_spec,
 )
 from gpu_console.application.task_config import (
+    PURCHASE_FIELDS,
     SHUTDOWN_LEAD,
     SHUTDOWN_MINIMUM,
-    SPEC_FIELDS,
+    STOCK_FIELDS,
     channel_list,
+    email_address,
     includes_event,
     integer,
     match_spec,
     next_time,
+    price_limit,
+    reject_extra_fields,
     run_deadline,
     run_window_expired,
     shanghai_time,
@@ -39,6 +43,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER, status_before_delete TEXT
 );
 CREATE INDEX IF NOT EXISTS tasks_due ON tasks(status, next_at);
+CREATE INDEX IF NOT EXISTS tasks_trash_due ON tasks(deleted_at) WHERE deleted_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS task_previews (
     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
     task_version INTEGER NOT NULL, definition_hash TEXT NOT NULL, token TEXT NOT NULL
@@ -56,6 +61,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS task_runs_schedule ON task_runs(task_id, scheduled_at)
     WHERE request_id IS NULL;
+CREATE INDEX IF NOT EXISTS task_runs_source ON task_runs(project_id,COALESCE(source_task_id,task_id));
 CREATE INDEX IF NOT EXISTS task_runs_due ON task_runs(state, next_check);
 CREATE INDEX IF NOT EXISTS task_runs_shutdown_review_due ON task_runs(phase, next_check) WHERE phase='review_shutdown';
 CREATE INDEX IF NOT EXISTS task_runs_project ON task_runs(project_id, created_at);
@@ -97,6 +103,26 @@ TERMINAL_RUNS = {"succeeded", "failed", "expired", "canceled", "missed"}
 TRASH_RETENTION_SECONDS = 7 * 86400
 TaskListView = Literal["current", "history", "trash"]
 TaskTrashAction = Literal["trash", "restore", "purge"]
+RunState = Literal["queued", "waiting", "reconciling", "manual_review", "succeeded", "reviewed", "failed", "expired", "canceled", "missed"]
+RunBusinessStatus = Literal["in_progress", "needs_attention", "completed", "history", "resolved", "failed", "unknown"]
+
+
+class RunDestination(TypedDict):
+    page: Literal["tasks"]
+    project_id: str
+    task_id: NotRequired[str]
+    run_id: NotRequired[str]
+
+
+class RunBusiness(TypedDict):
+    status: RunBusinessStatus
+    label: str
+    attention: bool
+    detail: str | None
+    observed_at: int
+    destination: RunDestination
+
+
 RUN_SOURCE_TASK = "COALESCE(r.source_task_id,r.task_id)"
 SHUTDOWN_OWNER_RUNS = "FROM shutdown_owners o JOIN task_runs r ON r.id=o.run_id AND r.project_id=o.project_id"
 SHUTDOWN_OWNER_TASK = f"COALESCE(o.task_id,{RUN_SOURCE_TASK})"
@@ -148,13 +174,8 @@ INSTANCE_RECHECK_PHASES = {"verify_start", "verify_stop", "verify_reboot", "veri
 PURCHASE_RECHECK_PHASES = {"verify_create", "manual_bind", "verify_cfs"}
 INSTANCE_RECHECK_SQL = "('verify_start','verify_stop','verify_reboot','verify_rename','verify_terminate','verify_resize')"
 RUN_CONFIG_ISSUE = """(
-    r.state='manual_review' AND r.phase IS NULL AND r.task_id IS NOT NULL AND (
-        json_extract(r.result,'$.task_config_issue')=1 OR (
-            json_type(r.snapshot,'$.template_id')='text'
-            AND json_extract(r.snapshot,'$.kind') IN ('stock','acquire')
-            AND NOT EXISTS (SELECT 1 FROM task_operations WHERE run_id=r.id)
-        )
-    )
+    r.state='manual_review' AND r.phase IS NULL AND r.task_id IS NOT NULL
+    AND json_type(r.result,'$.task_config_issue')='true'
 )"""
 RUN_LINKED_SHUTDOWN_JOIN = """LEFT JOIN task_runs linked_shutdown
     ON linked_shutdown.id=json_extract(r.result,'$.shutdown_run_id')
@@ -171,6 +192,7 @@ RUN_NEEDS_ATTENTION = f"""(
     r.phase='review_shutdown'
     OR json_type(r.result,'$.shutdown_cleanup_pending')='true'
     OR json_type(r.result,'$.purchase_binding_conflict')='true'
+    OR json_extract(r.result,'$.storage_state')='attachment_unverified'
     OR (r.state='reconciling' AND (
         r.phase='review_cancel_shutdown' OR (
             r.phase IN ('verify_create','manual_bind') AND json_type(r.result,'$.reviewable')='true'
@@ -194,6 +216,9 @@ RUN_BUSINESS_COLUMNS = f"""
         SELECT created_at FROM task_audit WHERE run_id=r.id AND action='release' ORDER BY id DESC LIMIT 1
     ) END AS business_released_at
 """
+RUN_BUSINESS_JOINS = f"""LEFT JOIN tasks t ON t.id=r.task_id AND t.project_id=r.project_id
+    {RUN_LINKED_SHUTDOWN_JOIN}
+"""
 
 
 class InstanceActionUnavailable(ValueError):
@@ -206,59 +231,6 @@ class TaskTrashConflict(ValueError):
 
 def initialize(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
-    with storage.transaction(conn):
-        task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
-        if "deleted_at" not in task_columns:
-            conn.execute("ALTER TABLE tasks ADD COLUMN deleted_at INTEGER")
-        if "status_before_delete" not in task_columns:
-            conn.execute("ALTER TABLE tasks ADD COLUMN status_before_delete TEXT")
-        run_columns = {row["name"] for row in conn.execute("PRAGMA table_info(task_runs)")}
-        if "source_task_id" not in run_columns:
-            conn.execute("ALTER TABLE task_runs ADD COLUMN source_task_id TEXT")
-            conn.execute("UPDATE task_runs SET source_task_id=task_id WHERE task_id IS NOT NULL")
-            conn.execute(
-                """UPDATE task_runs AS child SET source_task_id=(
-                       SELECT parent.task_id FROM task_runs parent
-                       WHERE parent.id=json_extract(child.snapshot,'$.config.parent_run_id')
-                         AND parent.project_id=child.project_id)
-                   WHERE child.source_task_id IS NULL AND json_extract(child.snapshot,'$.kind')='shutdown'""",
-            )
-        if "cancel_shutdown_on_confirmation" not in run_columns:
-            conn.execute("ALTER TABLE task_runs ADD COLUMN cancel_shutdown_on_confirmation INTEGER NOT NULL DEFAULT 0")
-        conn.execute("CREATE INDEX IF NOT EXISTS tasks_trash_due ON tasks(deleted_at) WHERE deleted_at IS NOT NULL")
-        conn.execute("CREATE INDEX IF NOT EXISTS task_runs_source ON task_runs(project_id,COALESCE(source_task_id,task_id))")
-        conn.execute(
-            """WITH duplicates AS (
-                   SELECT project_id,json_extract(data,'$.instance_id') AS instance_id
-                   FROM task_operations WHERE action='create' AND state='accepted'
-                     AND json_type(data,'$.instance_id')='text'
-                   GROUP BY project_id,instance_id HAVING count(DISTINCT run_id)>1
-               )
-               UPDATE task_runs SET result=json_set(result,'$.purchase_binding_conflict',json('true'))
-               WHERE json_type(result,'$.purchase_binding_conflict') IS NOT 'true' AND id IN (
-                   SELECT o.run_id FROM duplicates d JOIN task_operations o
-                   ON o.project_id=d.project_id AND json_extract(o.data,'$.instance_id')=d.instance_id
-                   WHERE o.action='create' AND o.state='accepted'
-               )"""
-        )
-        # Adjustment evidence survives the task definition just like purchase receipts.
-        if conn.execute("PRAGMA foreign_key_list(recovery_purchases)").fetchone() is not None:
-            conn.execute("ALTER TABLE recovery_purchases RENAME TO recovery_purchases_previous")
-            conn.execute("""CREATE TABLE recovery_purchases (
-                task_id TEXT PRIMARY KEY, adjustment INTEGER NOT NULL CHECK(adjustment>=0))""")
-            conn.execute("INSERT INTO recovery_purchases SELECT task_id,adjustment FROM recovery_purchases_previous")
-            conn.execute("DROP TABLE recovery_purchases_previous")
-    conn.execute(
-        """INSERT OR IGNORE INTO external_shutdown_observations (run_id,instance_id,region,zone,stop_at)
-           SELECT id,json_extract(result,'$.instance_id'),json_extract(result,'$.region'),
-                  json_extract(result,'$.zone'),json_extract(result,'$.shutdown_at')
-           FROM task_runs WHERE state='succeeded' AND json_extract(snapshot,'$.kind')='shutdown'
-            AND json_type(result,'$.shutdown_at')='integer' AND json_extract(result,'$.shutdown_at')>?
-            AND json_extract(result,'$.previous_shutdown_at')=json_extract(result,'$.shutdown_at')
-            AND json_extract(result,'$.shutdown_outcome') IS NULL
-            AND json_type(result,'$.instance_id')='text' AND json_type(result,'$.region')='text'
-            AND json_type(result,'$.zone')='text'""", (int(time()),),
-    )
 
 
 def encode(value: dict) -> str:
@@ -301,7 +273,9 @@ def run_view(row: sqlite3.Row) -> dict:
     run["kind"] = run["snapshot"]["kind"]
     if "warning_dismissed" in run:
         run["warning_dismissed"] = bool(run["warning_dismissed"])
-    if run["kind"] != "cancel_shutdown":
+    if run["kind"] == "cancel_shutdown":
+        run["shutdown_reviewable"] = run["state"] == "manual_review"
+    else:
         followup = run.get("shutdown_followup_id", run["result"].get("shutdown_run_id"))
         run["shutdown_reviewable"] = not followup and run["phase"] != "review_shutdown" and shutdown_review_target(run) is not None
     if not run.get("shutdown_followup_id"):
@@ -349,8 +323,11 @@ def run_with_business(row: sqlite3.Row) -> dict:
     released_at = run.pop("business_released_at")
     linked = json.loads(run.pop("business_linked_shutdown"))
     subject, kind = run, run["kind"]
-    destination = {"page": "tasks", "project_id": run["project_id"]}
-    destination.update({"task_id": task_id} if task_id else {"run_id": run["id"]})
+    destination: RunDestination = {"page": "tasks", "project_id": run["project_id"]}
+    if task_id:
+        destination["task_id"] = task_id
+    else:
+        destination["run_id"] = run["id"]
     if run.get("shutdown_followup_id") and run["result"].get("shutdown_confirmation") == "unconfirmed":
         subject, kind = linked, "shutdown"
         destination["run_id"] = run["shutdown_followup_id"]
@@ -370,6 +347,8 @@ def run_with_business(row: sqlite3.Row) -> dict:
         status, label, detail = "needs_attention", "旧预约清理待确认", "已提前关机，等待核对云端旧预约"
     elif result.get("purchase_binding_conflict"):
         status, label, detail = "needs_attention", "采购归属待核对", "同一实例关联多笔采购记录"
+    elif result.get("storage_state") == "attachment_unverified":
+        status, label = "needs_attention", "实例已运行，挂载待核实"
     elif result.get("shutdown_outcome") in {"early", "canceled", "superseded", "released"}:
         status, label = "completed", {
             "early": "已提前关机", "canceled": "已撤销", "superseded": "已改期", "released": "实例已释放",
@@ -379,7 +358,8 @@ def run_with_business(row: sqlite3.Row) -> dict:
         status, label = "history", "超过最晚开机时间"
     elif result.get("shutdown_outcome") == "confirmed" and review.get("outcome") not in {"kept", "stopped"}:
         status, label, detail = "completed", "已确认关机", "已回读到实例关机的证据"
-    elif state == "reviewed" or released_at is not None or review.get("resolved") is True:
+    elif (state == "reviewed" or released_at is not None or review.get("resolved") is True
+          or (result.get("purchase_review") or {}).get("outcome") == "not_purchased"):
         status, label = "resolved", {
             "matching": "已确认目标预约", "kept": "已保留云端预约", "stopped": "已确认关机",
         }.get(review.get("outcome"), "已核对")
@@ -390,12 +370,14 @@ def run_with_business(row: sqlite3.Row) -> dict:
         status, label = "needs_attention", "关机预约待处理"
         detail = review.get("detail") or "该次运行关联的云端关机预约尚未确认"
     elif attention:
-        status, label = "needs_attention", "待处理"
+        status, label = "needs_attention", "待人工核对" if state == "manual_review" else "待处理"
         detail = review.get("detail") or detail
     elif result.get("automation_reminded"):
         status, label = "history", "仅提醒"
     elif state == "succeeded" and (kind == "shutdown" or result.get("shutdown_confirmation") == "confirmed"):
         status, label = "completed", "关机预约已登记"
+    elif state == "waiting" and not subject["phase"] and result.get("capacity_wait_since") is not None:
+        status, label = "in_progress", "等待资源"
     else:
         status, label = {
             "queued": ("in_progress", "已排队"), "waiting": ("in_progress", "等待中"),
@@ -403,13 +385,14 @@ def run_with_business(row: sqlite3.Row) -> dict:
             "failed": ("failed", "执行失败"), "expired": ("history", "窗口已结束"),
             "missed": ("history", "已错过触发"), "canceled": ("history", "已取消"),
         }.get(state, ("unknown", "状态待核实"))
-    run["business"] = {
+    business: RunBusiness = {
         "status": status, "label": label, "attention": attention,
         "detail": detail, "observed_at": released_at or max(
             review.get("checked_at", 0), (result.get("shutdown_observation") or {}).get("checked_at", 0),
         ) or subject["updated_at"],
         "destination": destination,
     }
+    run["business"] = business
     return run
 
 
@@ -472,12 +455,9 @@ def prepare_purchase_retry(conn: sqlite3.Connection, body: dict) -> dict:
         raise ValueError("持续尝试开关须为布尔值")
     window = integer(body.get("window_seconds"), "等待秒数", PURCHASE_RETRY_MIN_SECONDS,
                      PURCHASE_RETRY_MAX_SECONDS) if retry else PURCHASE_PREVIEW_SECONDS
-    validated = validate_config("acquire", config | {
-        "max_price": body.get("max_price"), "skip_if_match": False, "purchase_limit": 1, "email": body.get("email"),
-    })
-    config.update(max_price=validated["max_price"], skip_if_match=False, purchase_limit=1)
-    if "email" in validated:
-        config["email"] = validated["email"]
+    config["max_price"] = price_limit(body.get("max_price"))
+    if body.get("email") is not None:
+        config["email"] = email_address(body["email"])
     channels = channel_list(body.get("channels", ["site"]), config)
     return {
         "kind": "acquire", "name": "持续尝试创建实例" if retry else "立即创建实例", "project_id": project_id,
@@ -487,13 +467,8 @@ def prepare_purchase_retry(conn: sqlite3.Connection, body: dict) -> dict:
 
 def purchase_retry_preview(snapshot: dict) -> dict:
     config = snapshot["config"]
-    zone = config["zones"][0]
-    spec = {key: config[key] for key in SPEC_FIELDS + ("quantity",) if key in config}
-    spec.update(region=zone["region"], zone=zone["zone"], disks=zone.get("resolved_disks", config["disks"]))
-    if shared_storage := zone.get("shared_storage", config.get("shared_storage")):
-        spec["shared_storage"] = shared_storage
     return {
-        "project_id": snapshot["project_id"], "spec": spec, "max_price": config["max_price"],
+        "project_id": snapshot["project_id"], "spec": purchase_specs(config)[0], "max_price": config["max_price"],
         "price_unit": "CNY/order" if config["charge_type"] in {"Day", "Month"} else "CNY/hour",
         "window_seconds": snapshot["window_seconds"], "retry": snapshot["purchase_retry"],
         "channels": snapshot["channels"], "email": config.get("email"),
@@ -507,16 +482,16 @@ def _purchase_retry_identity(snapshot: dict) -> dict:
     return spec
 
 
-def _validate_task_purchase(conn: sqlite3.Connection, body: dict) -> dict:
+def _validate_task_purchase(conn: sqlite3.Connection, body: dict, *, resolved_storage: bool = False) -> dict:
     definition = validate_task(body)
     config = definition["config"]
     if definition["kind"] == "start":
         cardless.require_snapshot_target(conn, definition["project_id"], config)
-    if config.get("stock_pool"):
+    if definition["kind"] == "stock":
         for zone in config["zones"]:
             catalog.resolve_compute(conn, config | zone)
     if definition["kind"] == "acquire":
-        definition["config"] = normalize_purchase_config(conn, definition["project_id"], definition["config"])
+        definition["config"] = normalize_purchase_config(conn, definition["project_id"], config, resolved=resolved_storage)
     return definition
 
 
@@ -525,9 +500,10 @@ def resolve_template(conn: sqlite3.Connection, body: dict, *, check_version: boo
         raise ValueError("任务请求无效")
     template_id = body.get("template_id")
     if template_id is None:
-        return _validate_task_purchase(conn, body)
+        return _validate_task_purchase(conn, body, resolved_storage=not check_version)
     template_id = text(template_id, "模板 ID")
-    if body.get("kind") not in {"stock", "acquire"}:
+    kind = body.get("kind")
+    if kind not in {"stock", "acquire"}:
         raise ValueError("只有库存通知或按模板获取实例任务可关联模板")
     project_id = text(body.get("project_id"), "项目")
     row = conn.execute(
@@ -541,26 +517,17 @@ def resolve_template(conn: sqlite3.Connection, body: dict, *, check_version: boo
     source = body.get("config")
     if not isinstance(source, dict):
         raise ValueError("任务配置无效")
-    template_fields = {*SPEC_FIELDS, "zones", "disks", "quantity", "skip_if_match", "zone_storage", "shared_storage",
-                       "cpu_auto", "stock_pool"}
-    config = {key: value for key, value in source.items() if key not in template_fields}
     template_config = json.loads(row["config"])
-    config.update({key: value for key, value in template_config.items() if key in template_fields})
-    if source.get("cpu_platform") is None or source.get("cpu_auto") or source.get("stock_pool"):
-        config.pop("cpu_platform", None)
-    elif not check_version:
-        config.pop("cpu_auto", None)
-        config.pop("stock_pool", None)
-        config["cpu_platform"] = source["cpu_platform"]
-    definition = _validate_task_purchase(conn, body | {"config": config})
-    if definition["kind"] == "stock" and not definition["config"].get("stock_pool"):
-        resolved = {
-            (zone["region"], zone["zone"]): zone["resolved_disks"]
-            for zone in template_config["zones"] if "resolved_disks" in zone
-        }
-        for zone in definition["config"]["zones"]:
-            if (zone["region"], zone["zone"]) in resolved:
-                zone["resolved_disks"] = resolved[zone["region"], zone["zone"]]
+    if kind == "stock":
+        reject_extra_fields(source, (*STOCK_FIELDS, "email"))
+        config = source | {key: template_config[key] for key in STOCK_FIELDS}
+        config["charge_type"] = "Spot" if config["charge_type"] == "Spot" else "Postpay"
+    else:
+        reject_extra_fields(source, (*PURCHASE_FIELDS, "max_price", "skip_if_match", "purchase_limit", "shutdown_at", "email"))
+        config = source | {key: template_config[key] for key in (*PURCHASE_FIELDS, "skip_if_match") if key in template_config}
+        if "quantity" not in template_config:
+            config.pop("quantity", None)
+    definition = _validate_task_purchase(conn, body | {"config": config}, resolved_storage=True)
     return definition | {"template_id": template_id, "template_version": row["version"]}
 
 
@@ -655,18 +622,18 @@ def mark_restored(conn: sqlite3.Connection, restored_at: int) -> None:
     instance_quotes.invalidate_unconsumed(conn)
     conn.execute("DELETE FROM instance_purchase_previews")
     conn.execute(
-        """UPDATE task_runs SET state='missed', reason='恢复旧备份后跳过历史触发', stopped=1, updated_at=?
+        """UPDATE task_runs SET state='missed', reason='备份恢复后跳过已过的触发时间', stopped=1, updated_at=?
            WHERE state IN ('queued','waiting') AND phase IS NULL AND scheduled_at<=?""",
         (restored_at, restored_at),
     )
     conn.execute(
-        """UPDATE task_runs SET stopped=1,reason='从旧备份恢复后请核对云端回执',updated_at=?
+        """UPDATE task_runs SET stopped=1,reason='备份已恢复，请核对云端回执',updated_at=?
            WHERE state IN ('reconciling','manual_review')""",
         (restored_at,),
     )
     for row in conn.execute("SELECT * FROM tasks WHERE next_at<=?", (restored_at,)).fetchall():
         task = task_view(row)
-        upsert_history(conn, task, task["next_at"], restored_at, "恢复旧备份后跳过历史触发")
+        upsert_history(conn, task, task["next_at"], restored_at, "备份恢复后跳过已过的触发时间")
         next_at = next_time(task["schedule"], restored_at, inclusive=False)
         status = "completed" if task["status"] == "active" and next_at is None else task["status"]
         conn.execute(
@@ -845,9 +812,6 @@ class TaskStore:
             existing = self._task(conn, task_id)
             self._validate_edit(existing, definition)
             preview_token = body.get("preview_token")
-            if preview_token is None and any(definition["config"].get(key) and not existing["config"].get(key)
-                                             for key in ("cpu_auto", "stock_pool")):
-                raise ValueError("切换规格规则前请重新预览并确认任务")
             if preview_token is not None:
                 receipt = conn.execute(
                     """SELECT 1 FROM task_previews
@@ -931,10 +895,7 @@ class TaskStore:
                 )
         config = snapshot["config"]
         if snapshot["kind"] == "acquire":
-            allowed = {
-                (zone["region"], zone["zone"]): config | {"disks": zone.get("resolved_disks", config["disks"])}
-                for zone in config["zones"]
-            }
+            allowed = {(spec["region"], spec["zone"]): spec for spec in purchase_specs(config)}
             matches = [item for item in instances if (item.get("region"), item.get("zone")) in allowed
                        and match_spec(item, allowed[item["region"], item["zone"]]) is not False]
         else:
@@ -1117,13 +1078,14 @@ class TaskStore:
                 ))
             config = json.loads(quote["config"]) | {"max_price": quote["price"]}
             try:
+                if "cpu_platform" not in current["spec"]:
+                    raise ValueError("报价缺少已核实的 CPU 平台，请重新询价")
                 verify_purchase_spec(conn, quote["project_id"], current["spec"])
-                if config.get("cpu_locked"):
-                    platform_candidates(conn, current["spec"] | {"cpu_auto": True, "cpu_locked": True})
+                platform_candidates(conn, current["spec"])
             except ValueError as error:
                 raise InstanceActionUnavailable(str(error)) from error
             if email is not None:
-                config["email"] = validate_config("acquire", config | {"email": email})["email"]
+                config["email"] = email_address(email)
             snapshot = {
                 "kind": "acquire", "name": "立即创建实例", "project_id": quote["project_id"],
                 "channels": selected_channels, "config": config, "instance_quote_id": quote_id,
@@ -1250,16 +1212,12 @@ class TaskStore:
         self, project_id: str | None = None, task_id: str | None = None, instance_id: str | None = None,
         *, attention: bool = False, automation_rule_id: str | None = None, limit: int = 200, offset: int = 0,
     ) -> list[dict]:
-        columns = f", {RUN_BUSINESS_COLUMNS}" if attention else ""
-        task_join = "LEFT JOIN tasks t ON t.id=r.task_id AND t.project_id=r.project_id" if attention else ""
         attention_filter = f"AND {RUN_NEEDS_ATTENTION}" if attention else ""
-        view = run_with_business if attention else run_view
         with storage.connect(self.path) as conn:
-            return [view(row) for row in conn.execute(
-                f"""SELECT r.*, w.run_id IS NOT NULL AS warning_dismissed {columns} FROM task_runs r
+            return [run_with_business(row) for row in conn.execute(
+                f"""SELECT r.*, w.run_id IS NOT NULL AS warning_dismissed, {RUN_BUSINESS_COLUMNS} FROM task_runs r
                     LEFT JOIN task_run_warning_dismissals w ON w.run_id=r.id
-                    {task_join}
-                    {RUN_LINKED_SHUTDOWN_JOIN if attention else ''}
+                    {RUN_BUSINESS_JOINS}
                     WHERE (:project_id IS NULL OR r.project_id=:project_id)
                     AND (:task_id IS NULL OR {RUN_SOURCE_TASK}=:task_id)
                     AND (:instance_id IS NULL OR {INSTANCE_RUN_MATCH})
@@ -1270,16 +1228,18 @@ class TaskStore:
                  "automation_rule_id": automation_rule_id, "limit": limit, "offset": offset},
             )]
 
-    def get_run(self, run_id: str) -> dict:
-        with storage.connect(self.path) as conn:
-            conn.execute("BEGIN")
+    def get_run(self, run_id: str, *, project_id: str | None = None, include_details: bool = True) -> dict:
+        with storage.connect(self.path) as conn, storage.transaction(conn, immediate=False):
             row = conn.execute(
-                f"""SELECT r.*, w.run_id IS NOT NULL AS warning_dismissed, linked_shutdown.id AS shutdown_followup_id
+                f"""SELECT r.*, w.run_id IS NOT NULL AS warning_dismissed, {RUN_BUSINESS_COLUMNS}
                     FROM task_runs r LEFT JOIN task_run_warning_dismissals w ON w.run_id=r.id
-                    {RUN_LINKED_SHUTDOWN_JOIN} WHERE r.id=?""",
-                (run_id,),
+                    {RUN_BUSINESS_JOINS}
+                    WHERE r.id=:run_id AND (:project_id IS NULL OR r.project_id=:project_id)""",
+                {"run_id": run_id, "project_id": project_id},
             ).fetchone()
-            run = run_view(require_row(row, "运行不存在"))
+            run = run_with_business(require_row(row, "此项目下没有该运行记录" if project_id is not None else "运行不存在"))
+            if not include_details:
+                return run
             capacity_retry = (
                 (run["source_task_id"] or run["task_id"]) is not None
                 and run["kind"] == "start" and "capacity_retry" in run["snapshot"]["config"]
@@ -1319,14 +1279,18 @@ class TaskStore:
             else:
                 conn.execute("DELETE FROM task_run_warning_dismissals WHERE run_id=?", (run_id,))
 
-    def queue_shutdown_review(self, run_id: str, keep_stop_at: int | None = None) -> dict:
+    def queue_shutdown_review(
+        self, run_id: str, keep_stop_at: int | None = None, *, project_id: str | None = None,
+    ) -> dict:
         """Queue an audited readback of the current schedule in the original scope."""
         with storage.connect(self.path) as conn, storage.transaction(conn):
             row = conn.execute(
                 f"""SELECT r.*, linked_shutdown.id AS shutdown_followup_id FROM task_runs r
-                    {RUN_LINKED_SHUTDOWN_JOIN} WHERE r.id=?""", (run_id,),
+                    {RUN_LINKED_SHUTDOWN_JOIN}
+                    WHERE r.id=:run_id AND (:project_id IS NULL OR r.project_id=:project_id)""",
+                {"run_id": run_id, "project_id": project_id},
             ).fetchone()
-            run = run_view(require_row(row, "运行不存在"))
+            run = run_view(require_row(row, "此项目下没有该运行记录" if project_id is not None else "运行不存在"))
             if run["kind"] == "cancel_shutdown":
                 if keep_stop_at is not None:
                     raise ValueError("取消预约核对不需要确认保留时间")
@@ -1379,9 +1343,13 @@ class TaskStore:
             }, now)
             return run_view(updated)
 
-    def queue_instance_recheck(self, run_id: str) -> dict:
+    def queue_instance_recheck(self, run_id: str, *, project_id: str | None = None) -> dict:
         with storage.connect(self.path) as conn, storage.transaction(conn):
-            run = run_view(require_row(conn.execute("SELECT * FROM task_runs WHERE id=?", (run_id,)).fetchone(), "运行不存在"))
+            row = conn.execute(
+                "SELECT * FROM task_runs WHERE id=:run_id AND (:project_id IS NULL OR project_id=:project_id)",
+                {"run_id": run_id, "project_id": project_id},
+            ).fetchone()
+            run = run_view(require_row(row, "此项目下没有该运行记录" if project_id is not None else "运行不存在"))
             phase = run["phase"]
             if phase not in INSTANCE_RECHECK_PHASES | PURCHASE_RECHECK_PHASES:
                 raise ValueError("此运行没有待核对的实例操作")

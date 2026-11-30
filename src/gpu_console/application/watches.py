@@ -83,11 +83,9 @@ def sync_bindings(conn: Connection) -> None:
         LEFT JOIN availability_reminders r ON r.watch_id=w.id
         WHERE b.watch_id IS NULL ORDER BY r.watch_id IS NULL,w.rowid""").fetchall()
     for row in rows:
-        spec = json.loads(row["spec"])
-        key = catalog_spec_id(spec)
-        if key in combos:
-            conn.execute("INSERT OR IGNORE INTO catalog_watch_bindings(watch_id,project_id,catalog_spec_id) VALUES (?,?,?)",
-                         (row["id"], row["project_id"], key))
+        key = json.loads(row["spec"])["catalog_spec_id"]
+        conn.execute("INSERT OR IGNORE INTO catalog_watch_bindings(watch_id,project_id,catalog_spec_id) VALUES (?,?,?)",
+                     (row["id"], row["project_id"], key))
     for row in conn.execute("SELECT watch_id,catalog_spec_id FROM catalog_watch_bindings WHERE baseline_at IS NOT NULL"):
         if row["catalog_spec_id"] not in combos:
             conn.execute("UPDATE catalog_watch_bindings SET baseline_at=NULL,baseline_available=NULL WHERE watch_id=?",
@@ -103,7 +101,7 @@ def view(conn: Connection, row: Row | dict, now: int, *, combos: dict | None = N
     if profiles is None:
         profiles = capacity.profiles(conn, row["project_id"], combos)
     saved = json.loads(row["spec"])
-    key = catalog_spec_id(saved)
+    key = saved["catalog_spec_id"]
     primary = _bound(conn, row["project_id"], key)
     binding = "duplicate" if primary and primary != row["id"] else "bound" if primary and key in combos else "unlisted"
     spec = (_spec(combos[key]) if key in combos else
@@ -138,12 +136,10 @@ def list_project(conn: Connection, project_id: str, now: int, *, history: bool =
         "SELECT * FROM watches WHERE project_id=? ORDER BY name,id", (project_id,))]
 
 
-def save(conn: Connection, project_id: str, name: str, key: str | None, legacy: dict | None = None,
+def save(conn: Connection, project_id: str, name: str, key: str,
          *, watch_id: str | None = None, expected_version: str | None = None) -> tuple[dict, bool]:
     if not catalog.project_known(conn, project_id):
         raise ValueError("平台目录中没有此项目，请同步项目后重试")
-    if key is None and legacy is not None:
-        key = catalog_spec_id(legacy)
     now = storage.now()
     combos = current_catalog(conn)
     if key not in combos:

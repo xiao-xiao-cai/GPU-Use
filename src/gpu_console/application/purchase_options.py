@@ -5,9 +5,11 @@ from sqlite3 import Connection
 from urllib.parse import urlsplit
 
 from gpu_console import storage
-from gpu_console.application.task_config import integer, price_limit, text, validate_spec
+from gpu_console.application.task_config import (
+    COMPUTE_FIELDS, SPEC_FIELDS, integer, price_limit, reject_extra_fields, text, validate_disks, validate_spec,
+)
 from gpu_console.domain.locations import SYSTEM_DISK_INCLUDED_GB
-from gpu_console.storage import catalog
+from gpu_console.storage import catalog, refresh
 
 # Regional storage and instance eligibility documented by CompShare.
 # https://www.compshare.cn/docs/operation/introduce/region
@@ -151,11 +153,10 @@ def create_options(
         cfs_known = fresh and snapshot["error"] is None and len(rows) <= 1
         if cfs_known and rows:
             cfs = rows[0]
-        if queue_cfs and not fresh:
-            conn.execute(
-                "INSERT OR IGNORE INTO refresh_requests(kind,scope,requested_at) VALUES ('cfs',?,?)",
-                (scope, storage.now()),
-            )
+        if queue_cfs and not fresh and not conn.execute(
+            "SELECT 1 FROM refresh_outcomes WHERE kind='cfs' AND scope=? AND finished_at IS NULL", (scope,),
+        ).fetchone():
+            refresh.submit(conn, "cfs", project_id, [scope])
     return {
         "system_disk": system_disk if reason is None else None, "data_disks": data_disks,
         "system_disk_backing": "cloud" if zone in BLOCK_ZONES else "local" if pod else None,
@@ -219,45 +220,56 @@ def _resolve_zone(
                                    for option in options["data_disks"]) for disk in data):
         raise ValueError("数据盘类型、数量或大小不适用于所选可用区和机型")
     shared_storage = _shared_storage(shared, options, paid=paid, require_snapshot=not verify)
-    return {"region": location["region"], "zone": location["zone"], "resolved_disks": [system, *data],
+    return {"region": location["region"], "zone": location["zone"], "disks": [system, *data],
             **({"shared_storage": shared_storage} if shared_storage else {})}
 
 
-def normalize_purchase_config(conn: Connection, project_id: str, config: dict, *, paid: bool = False) -> dict:
-    requested = config.get("zone_storage", [])
-    if not isinstance(requested, list) or any(not isinstance(row, dict) for row in requested):
+def validate_zone_storage(config: dict, *, resolved: bool) -> list[dict]:
+    requested = config.get("zone_storage")
+    zones = config["zones"]
+    if not isinstance(requested, list) or len(requested) != len(zones):
+        raise ValueError("请为每个所选可用区提供一项存储配置")
+    if any(not isinstance(row, dict) for row in requested):
         raise ValueError("按区磁盘配置无效")
-    locations = {(item["region"], item["zone"]) for item in config["zones"]}
+    locations = {(item["region"], item["zone"]) for item in zones}
     choices = {}
     for row in requested:
+        reject_extra_fields(row, ("region", "zone", "disks", "shared_storage"))
         key = (text(row.get("region"), "地域"), text(row.get("zone"), "可用区"))
         if key not in locations or key in choices:
             raise ValueError("磁盘配置的可用区重复或不在所选范围内")
-        choices[key] = row
-    zones = []
-    for location in config["zones"]:
-        if config.get("cpu_auto"):
-            catalog.resolve_compute(conn, config | location)
-        choice = choices.get((location["region"], location["zone"]), {})
-        disks = validate_spec(config | {"disks": choice.get("disks", config["disks"])}, purchasing=False)["disks"]
-        zones.append(_resolve_zone(conn, project_id, config, location, disks,
-                                   choice.get("shared_storage", config.get("shared_storage")), paid=paid))
-    zone_storage = [
-        {key: zone[key] for key in ("region", "zone", "shared_storage") if key in zone}
-        | {"disks": zone["resolved_disks"]}
-        for zone in zones
-    ]
-    return {key: value for key, value in config.items() if key != "shared_storage"} | {
-        "zones": zones, "disks": zones[0]["resolved_disks"], "zone_storage": zone_storage,
-    }
+        disks = validate_disks(row.get("disks", []), data_only=not resolved)
+        if resolved and sum(disk["purpose"] == "system" for disk in disks) != 1:
+            raise ValueError("已确认的按区存储必须包含一个系统盘")
+        choices[key] = {"region": key[0], "zone": key[1], "disks": disks}
+        if row.get("shared_storage") is not None:
+            choices[key]["shared_storage"] = row["shared_storage"]
+    return [choices[location["region"], location["zone"]] for location in zones]
+
+
+def normalize_purchase_config(
+    conn: Connection, project_id: str, config: dict, *, paid: bool = False, resolved: bool = False,
+) -> dict:
+    zone_storage = []
+    for location in validate_zone_storage(config, resolved=resolved):
+        catalog.resolve_compute(conn, config | location)
+        zone_storage.append(_resolve_zone(conn, project_id, config, location, location["disks"],
+                                          location.get("shared_storage"), paid=paid))
+    return config | {"zone_storage": zone_storage}
 
 
 def normalize_purchase_spec(conn: Connection, project_id: str, spec: dict, *, paid: bool = True) -> dict:
-    base = spec | {"zones": [{key: spec.get(key) for key in ("region", "zone")}]}
-    config = validate_spec(base, purchasing=False)
-    config = normalize_purchase_config(conn, project_id, config | {"shared_storage": spec.get("shared_storage")}, paid=paid)
-    validated = validate_spec(config | {"max_price": "0", "skip_if_match": False, "purchase_limit": 1}, purchasing=True)
-    return validated | config
+    reject_extra_fields(spec, (*COMPUTE_FIELDS, "image_id", "quantity", "region", "zone", "disks", "shared_storage"))
+    location = {key: spec.get(key) for key in ("region", "zone")}
+    config = validate_spec(spec | {"zones": [location]})
+    config.update(zone_storage=[location | {"disks": spec.get("disks", []), "shared_storage": spec.get("shared_storage")}],
+                  skip_if_match=False, purchase_limit=1)
+    return normalize_purchase_config(conn, project_id, config, paid=paid)
+
+
+def purchase_specs(config: dict) -> list[dict]:
+    fields = {key: config[key] for key in (*SPEC_FIELDS, "quantity") if key in config}
+    return [fields | location for location in config["zone_storage"]]
 
 
 def verify_purchase_spec(conn: Connection, project_id: str, spec: dict) -> None:
@@ -265,11 +277,9 @@ def verify_purchase_spec(conn: Connection, project_id: str, spec: dict) -> None:
 
 
 def platform_candidates(conn: Connection, spec: dict) -> list[dict]:
-    if not spec.get("cpu_auto"):
-        return [spec]
     combo = catalog.resolve_compute(conn, spec)
-    if spec.get("cpu_locked"):
-        if spec["cpu_platform"] not in combo["cpu_platforms"]:
-            raise ValueError("已确认报价的 CPU 平台已不在目录，请重新询价")
-        return [spec]
-    return [spec | {"cpu_platform": value} for value in catalog.automatic_platforms(combo)]
+    if "cpu_platform" not in spec:
+        return [spec | {"cpu_platform": value} for value in catalog.automatic_platforms(combo)]
+    if spec["cpu_platform"] not in combo["cpu_platforms"]:
+        raise ValueError("已确认报价的 CPU 平台已不在目录，请重新询价")
+    return [spec]

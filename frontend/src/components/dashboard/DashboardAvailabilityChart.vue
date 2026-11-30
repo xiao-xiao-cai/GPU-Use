@@ -105,9 +105,10 @@ function readDetails(event: Event) {
     <DashboardChart v-else class="availability-chart" :option="chartOptions" :description="description" />
     <ul v-if="!isLine" class="heatmap-legend" :aria-label="isPool ? '余量色阶' : stockRateName + '色阶'">
       <li v-for="band in heatmapBands" :key="band.label"><i :style="{ background: band.color }" aria-hidden="true"></i>{{ band.label }}</li>
+      <li><i class="outside-range" aria-hidden="true"></i>统计范围外</li>
     </ul>
-    <details v-if="mode !== 'pool-heatmap'" @toggle="readDetails">
-      <summary>查看逐小时数据</summary>
+    <details class="disclosure" @toggle="readDetails">
+      <summary>查看逐小时数据（北京时间）</summary>
       <div v-if="showTable" class="data-table-scroll heatmap-table-scroll" tabindex="0" role="region" aria-label="逐小时库存数据">
         <table aria-label="逐小时库存样本">
           <thead>
@@ -137,6 +138,7 @@ function readDetails(event: Event) {
 .heatmap-legend { display: flex; flex-wrap: wrap; gap: 7px 13px; padding: 0; list-style: none; color: var(--muted); font-size: .8rem; }
 .heatmap-legend li { display: flex; align-items: center; gap: 5px; }
 .heatmap-legend i { width: .65rem; height: .65rem; border-radius: 2px; }
+.heatmap-legend .outside-range { border: 1px solid var(--line); }
 .heatmap-table-scroll { --table-min-width: 30rem; max-height: 23rem; margin-top: 8px; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: .85rem; }
 td, th { padding: .4rem; border-bottom: 1px solid var(--line); }

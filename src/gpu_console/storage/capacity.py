@@ -26,19 +26,6 @@ def initialize(conn: Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS capacity_sample_slots ON capacity_samples(slot);
     """)
-    with storage.transaction(conn):
-        if conn.execute("INSERT OR IGNORE INTO availability_migrations VALUES ('scheduling-evidence-v1')").rowcount:
-            conn.execute("UPDATE catalog_watch_bindings SET baseline_at=NULL,baseline_available=NULL")
-            conn.execute("""
-                UPDATE notifications SET state='skipped',error='库存判断依据已升级'
-                WHERE state='pending' AND (
-                    event_id GLOB 'watch-stock:*' OR event_id GLOB 'rental-window:*'
-                    OR event_id IN (
-                        SELECT id || ':result' FROM task_runs WHERE json_extract(snapshot,'$.kind')='stock'
-                            AND json_extract(snapshot,'$.config.stock_pool')=1
-                    )
-                )
-            """)
 
 
 def encode(value: object) -> str:

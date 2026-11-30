@@ -60,29 +60,6 @@ def initialize(conn: Connection) -> None:
             ) WHERE TRUE {UPSERT_DIRTY};
         END;
     """)
-    # The rate just saved applies until the next manual rate, and only fills absent platform prices.
-    for event, name in (("INSERT", "insert"), ("UPDATE OF hourly_rate", "update")):
-        conn.executescript(f"""
-            CREATE TRIGGER IF NOT EXISTS dashboard_cost_dirty_on_rate_{name}
-            AFTER {event} ON dashboard_cost_manual_rates BEGIN
-                INSERT INTO dashboard_cost_dirty_days
-                SELECT NEW.project_id, day, NEW.instance_id, 0, 1, 0 FROM (
-                    WITH next_rate AS (
-                        SELECT COALESCE(MIN(effective_at),9223372036854775807) AS boundary
-                        FROM dashboard_cost_manual_rates WHERE project_id=NEW.project_id
-                          AND instance_id=NEW.instance_id AND effective_at>NEW.effective_at
-                    ), affected AS (
-                        SELECT MAX(i.start,NEW.effective_at) AS start, MIN(i.end,n.boundary) AS end
-                        FROM dashboard_cost_intervals i CROSS JOIN next_rate n
-                        WHERE i.project_id=NEW.project_id AND i.instance_id=NEW.instance_id
-                          AND i.platform_rate IS NULL AND i.charge_type IN ('Postpay','Spot')
-                          AND i.end>NEW.effective_at AND i.start<n.boundary
-                    )
-                    SELECT {_day_sql('start')} AS day FROM affected
-                    UNION SELECT {_day_sql('end - 1')} FROM affected
-                ) WHERE TRUE {UPSERT_DIRTY};
-            END;
-        """)
 
 
 def _cutoff(now: int) -> int:
@@ -118,8 +95,6 @@ def _calculate(conn: Connection, job: Row, *, estimate_costs: bool = True) -> tu
         return None
     progress = cost._progress(conn, project)
     first_at = progress["first_at"] if progress else None
-    rates = cost._rates(conn, project, instance)[instance] if estimate_costs else []
-    times = [at for at, _ in rates]
     counts, idle = cost._load_counts(rows)
     total = cost.Totals()
     last = None
@@ -129,9 +104,8 @@ def _calculate(conn: Connection, job: Row, *, estimate_costs: bool = True) -> tu
             continue
         last = row
         recovered = first_at is not None and row["start"] < first_at
-        pieces = cost._price_segments(row, start, end, rates, times) if estimate_costs else [(end - start, None, None)]
-        for seconds, rate, source in pieces:
-            total.add(row, seconds, low, whole_idle, rate, source, recovered)
+        rate = cost._interval_rate(row) if estimate_costs else None
+        total.add(row, end - start, low, whole_idle, rate, recovered)
     if last is None:
         return None
     return project, day, instance, min(last["end"], finish), last["name"], last["gpu_model"], last["charge_type"], (
@@ -218,7 +192,6 @@ def read(
         metadata[key] = {k: row[k] for k in ("instance_id", "name", "gpu_model", "charge_type")}
         data_through = max(data_through or 0, row["data_through"])
 
-    rates = cost._rates(conn, project, instance) if estimate_costs else {}
     report = cost._format_summary(conn, project, period, now, instance, cost._progress(conn, project),
-                                  rates, totals, days, metadata, per_instance, estimate_costs=estimate_costs)
+                                  totals, days, metadata, per_instance, estimate_costs=estimate_costs)
     return report | cost._detail_view([], []) | {"data_through": data_through, "aggregation_pending": pending is not None}

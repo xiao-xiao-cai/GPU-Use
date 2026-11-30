@@ -1,7 +1,7 @@
 ---
 name: gpu-backend-design
 description: >
-  设计和评审 FastAPI 接口、后台状态机、SQLite 持久化、外部调用边界或数据库兼容性时使用。
+  设计和评审 FastAPI 接口、后台状态机、SQLite 持久化、外部调用边界或数据切换时使用。
   Use when defining backend contracts, service ownership, transactional boundaries, idempotency or recovery semantics.
   Do NOT use for an isolated Python syntax fix, a UI layout decision or a request to buy or stop an instance.
 allowed-tools: Read, Glob, Grep, Bash
@@ -15,7 +15,8 @@ allowed-tools: Read, Glob, Grep, Bash
 2. 为读取和有副作用的请求分别定义成功语义。后台任务被接受后返回运行标识，并提供获取执行结果的方式。消费者能区分等待、成功、失败和结果待核对。
 3. 将输入校验、登录会话和响应映射放在 HTTP 边界。将任务编排及外部写调用归 `worker`，让领域规则可用普通输入和测试替身单独运行。只抽取已有使用者需要的接口。
 4. 标清 SQLite 的事务边界。列出必须一起提交的本地更新，以及事务结束后才发起的外部调用。记录两步之间进程退出时可用于恢复的状态，使用数据库唯一约束支撑跨进程去重。
-5. 对外部响应按字段白名单建模。说明分页是否完整、数据采样时间、空值与错误时的表现。评估新旧客户端、已有数据和回滚时的兼容性。
+5. 对外部响应按字段白名单建模。说明分页是否完整、数据采样时间、空值与错误时的表现。沿 Web、MCP 和 worker 核对当前输入、运行回执和结果读取，给有副作用的工具定义稳定的请求标识。
+6. 按当前结构初始化开发环境。已部署的业务记录需要保留时，定义独立转换入口、需要人工确认的记录、停服切换与成对回退的条件。
 
 涉及外部写入、幂等键、备份还原或任务重放时读取 [幂等与恢复评审规则](references/recovery-review.md)。
 
@@ -28,7 +29,7 @@ allowed-tools: Read, Glob, Grep, Bash
 | 失败与恢复 | 可重试错误、结果不明的处理、取消语义和对账证据 |
 | 验收 | 一条正常路径、一条具有实际风险的失败路径，以及如何观察结果 |
 
-规模很小的设计可合并为几个要点。对已存在的服务，以修改前调用方的行为作为兼容性基准。
+规模很小的设计可合并为几个要点。对已存在的服务，从当前业务入口确认用户能完成的动作和可读取的结果。
 
 ## Gotchas
 

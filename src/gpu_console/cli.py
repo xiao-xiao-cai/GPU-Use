@@ -12,6 +12,7 @@ from pwdlib import PasswordHash
 from gpu_console import storage
 from gpu_console.application import ssh_cli
 from gpu_console.config import Config
+from gpu_console.storage import maintenance
 
 
 def new_password_hash() -> str:
@@ -24,27 +25,26 @@ def new_password_hash() -> str:
 
 
 def init_admin(config: Config) -> None:
-    storage.initialize(config.db)
-    with storage.connect(config.db) as conn:
-        if conn.execute("SELECT 1 FROM administrators").fetchone():
-            raise ValueError("管理员已初始化")
-    username = input("管理员用户名：").strip()
-    if not 1 <= len(username) <= 64:
-        raise ValueError("用户名须为 1 至 64 个字符")
-    digest = new_password_hash()
-    with storage.connect(config.db) as conn:
-        try:
-            conn.execute("INSERT INTO administrators VALUES (1,?,?)", (username, digest))
-        except sqlite3.IntegrityError:
-            raise ValueError("管理员已初始化") from None
+    with maintenance.process_lock(config.data_dir, ".maintenance.lock", shared=True):
+        storage.initialize(config.db)
+        with storage.connect(config.db) as conn:
+            if conn.execute("SELECT 1 FROM administrators").fetchone():
+                raise ValueError("管理员已初始化")
+        username = input("管理员用户名：").strip()
+        if not 1 <= len(username) <= 64:
+            raise ValueError("用户名须为 1 至 64 个字符")
+        digest = new_password_hash()
+        with storage.connect(config.db) as conn:
+            try:
+                conn.execute("INSERT INTO administrators VALUES (1,?,?)", (username, digest))
+            except sqlite3.IntegrityError:
+                raise ValueError("管理员已初始化") from None
     print("管理员已初始化")
 
 
 def manage_mcp_token(config: Config, action: str, key_id: str | None) -> None:
     from gpu_console.mcp import auth
-    from gpu_console.storage.maintenance import process_lock
-
-    with process_lock(config.data_dir, ".maintenance.lock", shared=True):
+    with maintenance.process_lock(config.data_dir, ".maintenance.lock", shared=True):
         storage.initialize(config.db)
         with storage.connect(config.db) as conn, storage.transaction(conn):
             if action == "rotate":
@@ -71,6 +71,15 @@ def main() -> None:
     commands.add_parser("worker", help="启动后台采集、任务与通知")
     commands.add_parser("worker-health", help="检查后台心跳")
     commands.add_parser("backup", help="建立 SQLite 在线备份").add_argument("output", type=Path)
+    migration = commands.add_parser("migrate-db", help="预检、生成或安装当前结构的 SQLite 数据库")
+    migration.add_argument("--source", type=Path, help="使用 gpu-admin backup 生成的副本")
+    migration.add_argument("--hold-seconds", type=int, default=0, help="检查从现在起多少秒内将进入执行范围的任务和规则")
+    migration_mode = migration.add_mutually_exclusive_group(required=True)
+    migration_mode.add_argument("--check", action="store_true", help="检查备份是否可迁移")
+    migration_mode.add_argument("--output", type=Path, help="候选库路径")
+    migration_mode.add_argument("--install", type=Path, metavar="BACKUP", help="停服后安装候选库并保存切换前备份")
+    migration_mode.add_argument("--resume-check", action="store_true", help="启动后台前复核当前库中的任务、规则和通知")
+    migration_mode.add_argument("--rollback", type=Path, metavar="BACKUP", help="停服后换回本次切换保存的数据库")
     commands.add_parser("verify-boot-default", help="登记从官方创建页核实的系统盘默认配置").add_argument("profile", type=Path)
     commands.add_parser("verify-cardless-profile", help="登记已实测的无卡档位及可选官方小时价").add_argument("profile", type=Path)
     commands.add_parser("restore", help="从本地备份恢复，进入只读对账状态").add_argument("source", type=Path)
@@ -85,17 +94,23 @@ def main() -> None:
     token_actions.add_parser("status", help="列出各 Key 的脱敏状态")
     ssh_cli.register(commands.add_parser("ssh", help="从本机连接 GPU 实例 SSH"))
     args = parser.parse_args()
+    if args.command == "migrate-db":
+        if (args.check or args.output is not None) != (args.source is not None):
+            migration.error("仅 --check 和 --output 使用 --source")
+        if args.hold_seconds < 0 or (args.rollback is not None and args.hold_seconds):
+            migration.error("--hold-seconds 必须大于等于零，并用于预检、生成、安装或恢复前检查")
     try:
         config = Config.from_env()
         if args.command == "init":
             init_admin(config)
         elif args.command == "passwd":
-            storage.initialize(config.db)
             digest = new_password_hash()
-            with storage.connect(config.db) as conn, storage.transaction(conn):
-                if not conn.execute("UPDATE administrators SET password_hash=? WHERE id=1", (digest,)).rowcount:
-                    raise ValueError("请先初始化管理员")
-                conn.execute("DELETE FROM sessions")
+            with maintenance.process_lock(config.data_dir, ".maintenance.lock", shared=True):
+                storage.initialize(config.db)
+                with storage.connect(config.db) as conn, storage.transaction(conn):
+                    if not conn.execute("UPDATE administrators SET password_hash=? WHERE id=1", (digest,)).rowcount:
+                        raise ValueError("请先初始化管理员")
+                    conn.execute("DELETE FROM sessions")
             print("管理员密码已更新")
         elif args.command == "ssh":
             raise SystemExit(ssh_cli.run(config, args))
@@ -105,9 +120,7 @@ def main() -> None:
             from gpu_console.api import create_app
             from gpu_console.mcp.server import create_mcp_app
 
-            from gpu_console.storage.maintenance import process_lock
-
-            with process_lock(config.data_dir, ".maintenance.lock", shared=True):
+            with maintenance.process_lock(config.data_dir, ".maintenance.lock", shared=True):
                 app = create_app(config) if args.command == "web" else create_mcp_app(config)
                 uvicorn.run(app, host="0.0.0.0", port=8080, access_log=False, proxy_headers=False)
         elif args.command in ("worker", "worker-health"):
@@ -119,15 +132,32 @@ def main() -> None:
                 check_health(config)
         elif args.command == "mcp-token":
             manage_mcp_token(config, args.token_action, getattr(args, "key_id", None))
+        elif args.command == "migrate-db":
+            from gpu_console.storage import migration as db_migration
+
+            if args.install is not None:
+                report = db_migration.install(config.db, args.install, hold_seconds=args.hold_seconds)
+            elif args.resume_check:
+                report = db_migration.resume_check(config.db, hold_seconds=args.hold_seconds)
+            elif args.rollback is not None:
+                report = db_migration.rollback(config.db, args.rollback)
+            else:
+                if args.output is not None:
+                    db_migration.check_output_path(config.db, args.output)
+                report = db_migration.migrate(args.source, args.output, hold_seconds=args.hold_seconds)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            if not report["ready"]:
+                raise SystemExit(1)
         elif args.command == "verify-boot-default":
             from gpu_console.application.purchase_options import record_boot_disk
 
             profile = json.loads(args.profile.read_text())
             if not isinstance(profile, dict):
                 raise ValueError("系统盘核实记录必须是 JSON 对象")
-            storage.initialize(config.db)
-            with storage.connect(config.db) as conn, storage.transaction(conn):
-                record_boot_disk(conn, profile)
+            with maintenance.process_lock(config.data_dir, ".maintenance.lock", shared=True):
+                storage.initialize(config.db)
+                with storage.connect(config.db) as conn, storage.transaction(conn):
+                    record_boot_disk(conn, profile)
             print("已登记该规格的官方系统盘默认配置")
         elif args.command == "verify-cardless-profile":
             from gpu_console.storage.cardless import record_profile
@@ -135,13 +165,12 @@ def main() -> None:
             profile = json.loads(args.profile.read_text())
             if not isinstance(profile, dict):
                 raise ValueError("无卡核实记录必须是 JSON 对象")
-            storage.initialize(config.db)
-            with storage.connect(config.db) as conn, storage.transaction(conn):
-                record_profile(conn, profile)
+            with maintenance.process_lock(config.data_dir, ".maintenance.lock", shared=True):
+                storage.initialize(config.db)
+                with storage.connect(config.db) as conn, storage.transaction(conn):
+                    record_profile(conn, profile)
             print("已登记该可用区的无卡档位")
         else:
-            from gpu_console.storage import maintenance
-
             if args.command == "backup":
                 print(f"备份完成，UTC 秒时间 {maintenance.backup(config.db, args.output)}")
             elif args.command == "restore":

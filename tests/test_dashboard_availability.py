@@ -16,12 +16,13 @@ from gpu_console.worker.collection import Collector
 
 PROJECT = "org-availability"
 WATCH_ID = "example-watch"
+WATCH_SPEC = {
+    "region": "cn-hz", "zone": "cn-hz-01", "gpu_model": "4090", "gpu": 2,
+    "cpu": 16, "memory_gb": 64, "charge_type": "Postpay", "instance_type": "uhost",
+}
 WATCH = {
     "id": WATCH_ID, "project_id": PROJECT, "name": "杭州两卡",
-    "spec": json.dumps({
-        "region": "cn-hz", "zone": "cn-hz-01", "gpu_model": "4090", "gpu": 2,
-        "cpu": 16, "memory_gb": 64, "charge_type": "Postpay",
-    }),
+    "spec": json.dumps(WATCH_SPEC | {"catalog_spec_id": watches.catalog_spec_id(WATCH_SPEC)}),
 }
 BASE = datetime(2026, 11, 18, 15, 0, tzinfo=SHANGHAI)
 NOW = int(BASE.timestamp())
@@ -46,30 +47,6 @@ def add_watch(conn):
 def catalog_row(region="cn-hz", zone="cn-hz-01", status="Normal"):
     return {"region": region, "zone": zone, "gpu_model": "4090", "instance_type": "uhost", "status": status,
             "specs": [{"gpu": 2, "cpu": 16, "memory_gb": 64}]}
-
-
-def test_catalog_replaces_same_bucket_and_keeps_unknown_separate(db):
-    hangzhou, beijing = catalog_row(), catalog_row("cn-bj", "cn-bj-01", "SoldOut")
-    observations.record_catalog(db, [hangzhou, beijing], NOW)
-    observations.record_catalog(db, [hangzhou, beijing, beijing | {"status": "Normal"}], NOW + 5)
-    observations.record_catalog(db, [hangzhou, beijing], NOW + 2)
-    result = availability.query(db, source="catalog", now=NOW + 10)
-    bj, hz = result["items"]
-    assert bj["available"] is None and bj["known_count"] == 0
-    assert hz["available"] is True and hz["known_count"] == hz["available_count"] == 1
-
-    observations.record_catalog(db, None, NOW + 20)
-    result = availability.query(db, source="catalog", key=hz["key"], now=NOW + 25)
-    item = result["detail"]["item"]
-    assert item["observed_at"] == NOW + 20 and item["available"] is None
-    assert item["known_count"] == item["available_count"] == 0
-
-    observations.record_catalog(db, [hangzhou, beijing], NOW + 300)
-    observations.record_catalog(db, [hangzhou], NOW + 600)
-    result = availability.query(db, source="catalog", region="cn-bj", now=NOW + 600)["items"][0]
-    assert result["available"] is None and result["known_count"] == 1 and result["available_count"] == 0
-    assert result["observed_at"] == NOW + 600
-    assert availability.query(db, source="catalog", now=NOW + 1201)["items"][1]["available"] is None
 
 
 def record_stock(conn, available, when):
@@ -129,13 +106,7 @@ def test_pool_reference_reuses_valid_history_by_pool_and_prefers_verified_total(
     assert all(row["reference"] is None for row in availability.pool_snapshot(db, now[0] + 601)["data"])
 
 
-def test_historical_peak_backfills_retained_samples_and_survives_trimming(db):
-    db.executescript("""
-        DROP TRIGGER availability_pool_peak_insert;
-        DROP TRIGGER availability_pool_peak_update;
-        DROP TABLE availability_pool_peaks;
-        DELETE FROM availability_migrations WHERE name='pool-peaks-v1';
-    """)
+def test_historical_peak_survives_sample_trimming(db):
     scope = ("cn-hz-01", "4090", "exclusive")
     old_peak_at = NOW - observations.WINDOW_SECONDS - 3600
 
@@ -144,8 +115,6 @@ def test_historical_peak_backfills_retained_samples_and_survives_trimming(db):
 
     report(old_peak_at, 100)
     report(NOW, 20)
-    observations.initialize(db)
-    observations.initialize(db)
 
     def reference(at):
         [row] = availability_rollups.pool_references(db, at, {})
@@ -186,7 +155,7 @@ def test_rolling_bounds_and_independent_retention(db):
     assert db.execute("SELECT COUNT(*) FROM availability_pool_samples").fetchone()[0] == 2
 
 
-def test_hourly_stock_rollups_match_raw_bounds_overwrite_and_legacy_backfill(db):
+def test_hourly_stock_rollups_match_raw_bounds_and_overwrites(db):
     since = NOW - observations.WINDOW_SECONDS
     for when, available in (
         (since + 2, False), (since + 302, True), (since + 3602, False),
@@ -208,34 +177,8 @@ def test_hourly_stock_rollups_match_raw_bounds_overwrite_and_legacy_backfill(db)
 
     assert observed() == expected
     assert db.execute("SELECT SUM(count) FROM availability_hourly_counts").fetchone()[0] == 6
-    db.execute("DELETE FROM availability_migrations WHERE name='hourly-counts-v1'")
-    db.execute("DELETE FROM availability_hourly_counts")
-    availability_rollups.initialize(db)
-    availability_rollups.initialize(db)
-    assert observed() == expected
     observations.trim(db, NOW + 9 * 86400)
     assert db.execute("SELECT COUNT(*) FROM availability_hourly_counts").fetchone()[0] == 0
-
-
-def test_legacy_watch_history_migrates_latest_actual_once(tmp_path, monkeypatch):
-    path = tmp_path / "legacy.sqlite3"
-    monkeypatch.setattr(storage, "now", lambda: NOW)
-    with storage.connect(path) as conn:
-        conn.executescript(storage.SCHEMA)
-        add_watch(conn)
-        conn.executemany(
-            "INSERT INTO stock_history VALUES (?,?,?,?)",
-            [
-                (WATCH_ID, NOW - 86400, 1, None), (WATCH_ID, NOW - 86399, 1, "poll failed"),
-                (WATCH_ID, NOW - 300, 0, None), ("removed-watch", NOW - 60, 1, None),
-            ],
-        )
-        observations.initialize(conn)
-        observations.record_watch(conn, WATCH, True, NOW - 298)
-        observations.initialize(conn)
-        rows = conn.execute("SELECT * FROM availability_watch_samples ORDER BY slot").fetchall()
-        assert [(row["watch_id"], row["available"]) for row in rows] == [(WATCH_ID, None), (WATCH_ID, 1)]
-        assert rows[1]["observed_at"] == NOW - 298
 
 
 def seed_recommendations(conn):
@@ -400,20 +343,19 @@ def test_long_collection_interval_cannot_reuse_stale_positive_for_reminder(db, m
     assert db.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] == 0
 
 
-def test_legacy_bindings_keep_preferred_reminder_and_missing_spec(tmp_path):
-    path = tmp_path / "legacy-bindings.db"
+def test_bindings_keep_preferred_reminder_and_unlisted_spec(tmp_path):
+    path = tmp_path / "bindings.db"
     storage.initialize(path)
     spec = json.loads(WATCH["spec"])
     with storage.connect(path) as conn:
         add_watch(conn)
-        conn.execute("INSERT INTO watches VALUES ('with-reminder',?,'第二个关注',?)",
-                     (PROJECT, json.dumps(spec | {"cpu_platform": "AMD", "image_id": "image-a"})))
-        conn.execute("INSERT INTO watches VALUES ('no-catalog',?,'待重新绑定',?)",
-                     (PROJECT, json.dumps(spec | {"gpu": 10})))
+        conn.execute("INSERT INTO watches VALUES ('with-reminder',?,'第二个关注',?)", (PROJECT, json.dumps(spec)))
+        unlisted = spec | {"gpu": 10}
+        unlisted["catalog_spec_id"] = watches.catalog_spec_id(unlisted)
+        conn.execute("INSERT INTO watches VALUES ('no-catalog',?,'待重新绑定',?)", (PROJECT, json.dumps(unlisted)))
         observations.save_reminder(conn, "with-reminder", "advance", ["feishu"])
         conn.execute("INSERT INTO snapshots VALUES ('catalog','',?,?,NULL)", (json.dumps([catalog_row()]), NOW))
-        observations.record_watch(conn, WATCH, True, NOW)
-    storage.initialize(path)
+        watches.sync_bindings(conn)
     storage.initialize(path)
     with storage.connect(path) as conn:
         entries = {row["id"]: row for row in watches.list_project(conn, PROJECT, NOW, history=True)}
@@ -423,27 +365,6 @@ def test_legacy_bindings_keep_preferred_reminder_and_missing_spec(tmp_path):
         assert entries["with-reminder"]["available"] is None and not entries["with-reminder"]["history"]
         assert observations.reminder(conn, "with-reminder") == {"mode": "advance", "channels": ["feishu"]}
         assert entries["no-catalog"]["binding_status"] == "unlisted"
-
-
-def test_legacy_inferred_alerts_and_old_samples_do_not_seed_capacity(db):
-    from gpu_console.storage import capacity
-
-    record_stock(db, True, NOW)
-    observations.record_watch(db, WATCH, True, NOW)
-    db.execute("UPDATE catalog_watch_bindings SET baseline_at=?,baseline_available=1", (NOW,))
-    db.execute("DELETE FROM availability_migrations WHERE name='scheduling-evidence-v1'")
-    storage.emit(db, "watch-stock:example-watch:old", {"watch_id": WATCH_ID}, ["feishu", "site"])
-    capacity.initialize(db)
-    item = availability.query(db, source="watch", project_id=PROJECT, key=WATCH_ID, now=NOW)["detail"]["item"]
-    assert item["remaining_cards"] == 2 and item["available"] is None and item["known_count"] == 0
-    baseline = db.execute("SELECT baseline_at,baseline_available FROM catalog_watch_bindings").fetchone()
-    assert tuple(baseline) == (None, None)
-    assert dict(db.execute("SELECT channel,state FROM notifications ORDER BY channel").fetchall()) == {
-        "feishu": "skipped", "site": "delivered",
-    }
-    record_spec(db, False, NOW)
-    capacity.initialize(db)
-    assert availability.query(db, source="watch", project_id=PROJECT, now=NOW)["items"][0]["available"] is False
 
 
 def test_incomplete_matrix_keeps_history_and_does_not_promote_false_to_pool_result(db):

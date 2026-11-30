@@ -63,9 +63,9 @@ docker compose exec web gpu-admin passwd
 
 空转成本、整机低负载成本和每加权 GPU·小时费用，按实例和服务时间将实际算力账单与 GPU 占用时段匹配，再根据监控分摊现金实付。当天尚未入账且具备费率与逐卡监控的时段提供单独的估算。占卡、低负载和利用率加权卡时来自监控，保留近 30 天。
 
-实例清单缺少平台算力单价时，后台按实例 ID 补查。详情展示最新采集的单价和采集时间，历史成本使用对应区间内采集的费率或手填费率。
+实例清单缺少平台算力单价时，后台按实例 ID 补查。详情展示最新采集的单价和采集时间。按量或抢占实例的待入账估算采用对应采样时段记录的平台费率，缺价时单独标注。
 
-已关机的实例卡片用一个标签显示平台池余量、本规格可用台数和当前开机状态，采样时间见标签提示。池余量每 5 分钟采集一次，余量为零时显示 0 张。规格探测按实例的规格、镜像和磁盘配置检查能否分配一台，结果充足时显示「本规格至少可用 1 台」，容量不足时显示「本规格可用 0 台」。实际能否启动以平台开机回执为准。后台单独保存每台实例最近读到的有卡规格，无卡运行只更新实时状态。无卡关机后，后台继续用保存的有卡规格检查库存。从未读到原有卡规格时显示「原有卡规格未读到」。详情中的报价与库存按所选配置核对。已关机的实例可从「更多操作 → 更改规格」选择同 GPU 型号的新配置，核对差价后提交后台。改配完成后保持关机，可在任务中心查看回读结果。
+已关机的实例卡片集中显示开机条件、平台池余量和本规格的容量探测结果，采样时间见提示。池余量每 5 分钟采集一次，余量为零时显示 0 张。规格探测按实例的规格、镜像和磁盘配置检查能否分配一台，结果充足时显示「本规格至少可用 1 台」，容量不足时显示「本规格可用 0 台」。实际能否启动以平台开机回执为准。后台保存每台实例最近读到的有卡规格，用于无卡运行结束后的库存检查。详情中的报价与库存按所选配置核对。已关机的实例可从「更多操作 → 更改规格」选择同 GPU 型号的新配置，核对差价后提交后台。改配完成后保持关机，可在任务中心查看回读结果。
 
 ### 无卡开机与循环关机
 
@@ -82,19 +82,19 @@ docker compose exec web gpu-admin passwd
 
 管理员可补充同区同档的官方小时价，或登记其他可用区实测通过的配置。登记前确认实例列表能回读 `Running`、`GPU=0`、此次 `StartTime` 和实际 CPU / 内存，且云端关机预约能登记并回读。在部署主机运行 `GPU_DATA_DIR=./data uv run --locked gpu-admin verify-cardless-profile /path/to/profile.json`。JSON 包含 `region`、`zone`、`spec`（`A`、`B` 或 `C`）、`cpu`、`memory_gb`，以及可选的 `standard_hourly_cny`（该区该档官方小时价）。
 
-MCP `gpu_start_instance` 与开机任务的 `config` 接受 `boot_mode=without_gpu` 和 `without_gpu_spec`；省略则保持有卡。仅开机任务可设置 `shutdown_after_seconds`，与原 `shutdown_at` 互斥。升级时先停止旧 Worker，避免其忽略新增字段；开启档位后如需回退，先停写并核对、停用包含新字段的开机任务与 CPU 规则，以及对应在途回执和预约，不能让旧 Worker 直接继续执行这些任务。
+MCP `gpu_start_instance` 与开机任务的 `config` 接受 `boot_mode=without_gpu` 和 `without_gpu_spec`，默认按有卡模式启动。开机任务可用 `shutdown_after_seconds` 配置运行时长，或用 `shutdown_at` 设置关机时刻。
 
 「实例总览 → 已释放」保留最后能确认的规格和释放回执，可回查保留期内的监控、成本和用量。「独立存储」列出数据盘和云存储 Pro，包括未挂载的资源。后台每 5 分钟回读资源和挂载关系，每天刷新账号报价，每周刷新标准价。容量或计费规格变化时提前询价，当前价格旁标明来源。独立数据盘在未挂载时仍按平台规则计费。
 
 占卡试算按最迟开训时间和准备缓冲回放近七天库存，从达到历史库存门槛的候选中比较提前持有和训练费用。输入费率须采用同一算力费用口径。MCP 对应工具为 `gpu_get_cost_summary` 和 `gpu_plan_gpu_rental`，两者只读。
 
-可从机型目录关注现有组合，并为关注规格订阅租卡时段提醒。关注、租卡试算和「仅通知有货」任务使用平台调度探测。关注按保存的 GPU 卡数、CPU 核数和内存组合检查，后台使用默认系统盘和自动 CPU 平台。普通可用区使用官方系统镜像，容器可用区使用官方容器镜像。探测失败或结果超过 10 分钟时显示待核对。升级前的余量记录保留在余量图中，规格可租率从新探测开始累计。外部提醒沿用现有飞书或邮件配置。
+在「GPU 库存 → 机型目录」关注平台规格，再到「数据看板 → 库存趋势」订阅租卡时段提醒。关注、租卡试算和「仅通知有货」任务使用平台调度探测。后台按所选目录规格检查，使用默认系统盘和自动 CPU 平台。普通可用区使用官方系统镜像，容器可用区使用官方容器镜像。探测失败或结果超过 10 分钟时显示待核对。提醒通过已配置的飞书或邮件渠道投递。
 
 ## 创建实例与缺货等待
 
 在「实例总览 → 创建实例」选择可用区、机型、计费方式和镜像。系统盘采用已核实的官方默认配置。支持数据盘的规格可选择盘型和容量。普通云存储的开通在平台控制台完成。容器可用区的云存储 Pro 支持选择已有资源，或确认独立的开通、扩容价格上限。
 
-创建实例、模板和采购任务时，选择平台提供的 GPU 张数、CPU 核数和内存组合。CPU 平台由系统按区选配。下单前后台核验完整配置、容量和报价。已保存的旧任务编辑并重新确认后启用自动选配。
+创建实例、模板和采购任务时，选择平台提供的 GPU 张数、CPU 核数和内存组合。CPU 平台由系统按区选配。下单前后台核验完整配置、容量和报价。
 
 华北二A、上海二B提供 100 GB 默认云硬盘系统盘、可选数据盘和对象存储。华北一C、上海二A、上海二C使用 50 GB 默认本地系统盘及云存储 Pro，仅支持容器及普通计费池。区级默认值用于当前机型目录支持该盘型和容量的规格。 [官方 GPU 可用区说明](https://www.compshare.cn/docs/operation/introduce/region)
 
@@ -122,7 +122,7 @@ MCP `gpu_start_instance` 与开机任务的 `config` 接受 `boot_mode=without_g
 
 独立的 `mcp` 服务提供 Streamable HTTP，默认地址为 `http://127.0.0.1:18081/mcp`。发布端口可用 `GPU_MCP_BIND_PORT` 调整。使用 HTTPS 反代时，将 `GPU_MCP_PUBLIC_URL` 设为客户端可达的完整地址，包含 `/mcp`，并保留请求的 Host。其他允许的 Host 和 Origin 可分别通过 `GPU_MCP_TRUSTED_HOSTS` 和 `GPU_MCP_TRUSTED_ORIGINS` 指定。
 
-登录「设置与通知 → MCP 配置」，为每个客户端签发独立 Key，按需添加管理或 SSH 权限。复制 Key 和所用客户端的配置。Key 只在签发和轮换后显示一次。旧版 Key 会迁入列表并保留其权限，切换客户端地址后可继续使用。用完旧 Key 后，可在界面撤销。作为本机管理入口，`docker compose exec -T web gpu-admin mcp-token status` 列出 Key 的 ID 和状态，`rotate --key-id <ID>` 或 `revoke --key-id <ID>` 对指定 Key 生效。
+登录「设置与通知 → MCP 配置」，为每个客户端签发独立 Key，按需添加管理或 SSH 权限。复制 Key 和所用客户端的配置。Key 只在签发和轮换后显示一次，可在同一页面查看状态、轮换或撤销。作为本机管理入口，`docker compose exec -T web gpu-admin mcp-token status` 列出 Key 的 ID 和状态，`rotate --key-id <ID>` 或 `revoke --key-id <ID>` 对指定 Key 生效。
 
 以下命令为运行在部署主机的 Codex 添加默认连接。远程使用时，把 URL 换成管理台显示的客户端可达地址。提供 Key 后，在同一环境中启动 Codex。图形客户端可在其凭据设置里使用对应 Key 和 `Authorization: Bearer <MCP_KEY>`。
 
@@ -135,13 +135,13 @@ codex mcp add gpu-console --url 'http://127.0.0.1:18081/mcp' --bearer-token-env-
 
 启用项目里的 `gpu-management` Skill 后，可在聊天中查询实例和监控，管理任务、自动化规则、模板、库存关注与通知。购买、释放和影响自动采购的改动先展示预览，再根据你的聊天确认提交。MCP 校验预览和请求标识。 [GPU 管理 Skill](.agents/skills/gpu-management/SKILL.md)
 
-虚机释放要求目标已关机，关联任务和规则已逐项处理。`GPU_MCP_RELEASE_CHARGE_TYPES` 默认允许按量后付费。包日、包月和抢占式的部署能力需逐类完成平台核对后加入该配置。镜像回退前应暂停云端写入，核对仍在途的释放记录，随后恢复与旧版兼容的运行状态。
+`gpu_list_instances` 按项目读取实例，传 `view="archived"` 查看归档。用 `gpu_get_instance` 和 `gpu_get_metrics` 读取归档详情和留存监控。操作提交后，用返回的运行 ID 调用 `gpu_get_run` 查看最新状态和回执。`gpu_list_runs` 的 `attention=true` 对应任务中心待处理事项。
 
-回退至 0.25.0 之前的镜像前，等待已提交的改配运行回读结束，并取消未发送的改配运行。
+虚机释放要求目标已关机，关联任务和规则已逐项处理。`GPU_MCP_RELEASE_CHARGE_TYPES` 默认允许按量后付费。包日、包月和抢占式的部署能力需逐类完成平台核对后加入该配置。
 
 ### SSH 到 GPU 实例
 
-第一版支持优云智算平台密码登录。先用已有可信的 SSH 会话或实例控制台读取服务器公钥（如 `/etc/ssh/ssh_host_ed25519_key.pub`），再在部署主机的 `secrets/gpu-ssh-targets.json` 登记目标。文件为 JSON 数组，每项含 `project_id`、`instance_id` 和 `host_key`，其中 `host_key` 填完整公钥行（算法和 Base64 内容，可带注释）。文件使用 `0600`，按现有私密文件的配置方式授权容器 UID `10001` 只读。登记后，持有 SSH 权限 Key 的客户端可以使用实例配置的 SSH 用户执行命令。更新主机公钥时先从可信渠道重新核实。
+SSH 工具使用优云智算平台密码登录。先用可信的 SSH 会话或实例控制台读取服务器公钥（如 `/etc/ssh/ssh_host_ed25519_key.pub`），再在部署主机的 `secrets/gpu-ssh-targets.json` 登记目标。文件为 JSON 数组，每项含 `project_id`、`instance_id` 和 `host_key`，其中 `host_key` 填完整公钥行（算法和 Base64 内容，可带注释）。文件使用 `0600`，按现有私密文件的配置方式授权容器 UID `10001` 只读。登记后，持有 SSH 权限 Key 的客户端可以使用实例配置的 SSH 用户执行命令。更新主机公钥时先从可信渠道重新核实。
 
 在部署主机的项目目录运行以下命令。这个入口使用已有后台密码服务，需要本机账号可以访问 `data/.ssh.sock`。将示例 ID 换成 MCP 查到的项目和实例 ID。
 
@@ -162,14 +162,14 @@ uv run --locked gpu-admin ssh close project-example instance-example
 
 在任务表单中选择该任务的通知事件和渠道。任务成功启动或新建实例后，该次开机的持续空闲提醒使用任务的通知配置。其他实例的空闲提醒使用设置页的默认配置。
 
-在管理台打开「设置与通知 → 投递记录 → 通知渠道 → 配置飞书」，按你已有的机器人选择配置方式。
+在管理台打开「设置与通知 → 飞书规则 → 配置飞书」，按你的机器人类型填写配置。
 
 - **应用机器人（企业自建应用）**。在飞书开发者后台进入应用，从「凭证与基础信息 → 应用凭证」复制 App ID 和 App Secret。启用机器人能力，在「权限管理」开通 `im:message:send_as_bot`，发布新版本并把接收用户加入可用范围。回管理台填入应用凭证。发给个人时填写飞书邮箱或该应用下的 Open ID。已有机器人单聊时，可以从会话设置复制完整的 `oc_` 会话 ID，填到管理台的「群会话 ID」选项。群聊的会话 ID 也填在这里，并先把应用机器人加入群聊。 [飞书发送消息文档](https://open.feishu.cn/document/server-docs/im-v1/message/create)
 - **群自定义机器人（Webhook）**。在飞书群打开「设置 → 群机器人 → 添加机器人 → 自定义机器人」，复制 Webhook 地址。如果机器人开启了签名校验或自定义关键词，在管理台填写对应值。
 
-保存后选择飞书并点击「发送测试消息」，在投递记录查看回执，再在目标会话确认实际送达。按需在采集与提醒、任务或库存关注中启用对应订阅。
+保存后点击「发送测试消息」，在投递记录查看回执，再在目标会话确认实际送达。按需在采集与提醒、任务或库存关注中启用对应订阅。
 
-页面保存的配置存放在 `secrets/feishu-settings/`，下次投递自动生效。保存前，后台继续使用原有的 `secrets/feishu_webhook_url`、`secrets/feishu_sign_secret` 和可选的 `secrets/feishu_keyword`。
+页面保存的配置存放在 `secrets/feishu-settings/config.json`，下次投递读取当前配置。数据库和 `secrets/` 分别备份。
 
 阿里云邮件推送使用 `secrets/aliyun_access_key_id`、`secrets/aliyun_access_key_secret` 和 `secrets/aliyun_mail_sender`，当前使用华东 1 邮件推送端点。每个文件只保存对应值。设置权限为 `0600` 后，用 `setfacl -m u:10001:r-- <文件>` 授予 worker 读取权限，然后运行 `docker compose restart worker`。
 
@@ -181,7 +181,7 @@ uv run --locked gpu-admin ssh close project-example instance-example
 
 若标签没有触发发布，在 `main` 上运行 `gh workflow run ci.yml --ref main -f release_tag=v0.30.1`。将示例值换成已推送的版本标签，无需移动标签。
 
-在 Actions 任务摘要中复制 `Deployment image`（含 `@sha256:`），通过宿主机 Docker 代理拉取。核对镜像的 OCI 版本、Git 修订与发布记录一致，并用该镜像完成[隔离验收](.agents/skills/gpu-deployment/SKILL.md#隔离测试与自动收尾)。已有部署先按下文备份，再停止旧 worker；仅将 `.env` 的 `GPU_IMAGE` 替换为上述摘要引用。启动并检查三个服务：
+在 Actions 任务摘要中复制 `Deployment image`（含 `@sha256:`），通过宿主机 Docker 代理拉取。核对镜像的 OCI 版本、Git 修订与发布记录一致，并用该镜像完成[隔离验收](.agents/skills/gpu-deployment/SKILL.md#隔离测试与自动收尾)。记录当前运行的摘要、对应 Compose 和备份文件。已有库需要转换时走下方维护入口；同一结构内切换时先备份，再停止 worker 和受影响的服务，将 `.env` 的 `GPU_IMAGE` 改为目标摘要后启动服务。
 
 ```bash
 docker compose config --images
@@ -189,7 +189,33 @@ docker compose up -d --no-build --pull never --wait --wait-timeout 120
 docker compose ps
 ```
 
-确认 `web`、`mcp` 和 `worker` 都使用已验收的同一镜像 ID。切换失败时恢复原 `GPU_IMAGE` 和旧服务，不自动还原数据库。
+确认 `web`、`mcp` 和 `worker` 都使用已验收的同一镜像 ID，通过 `web`、`mcp` 的 `/healthz` 和 `gpu-admin worker-health` 检查健康。
+
+### SQLite 结构切换
+
+新建环境会初始化当前结构。已有 v0.30.5 数据库使用 `gpu-admin migrate-db` 转换，保留账单、库存趋势、运行回执、实例档案和 MCP Key。Web 登录会话、未提交报价及预览会重新生成。先用运行中的 Web 创建在线备份，将目标摘要设为 `deployment_image`，再用目标镜像预检副本。`--hold-seconds` 填预计从停服到读回验收所需的秒数。
+
+```bash
+docker compose exec -T web gpu-admin backup /app/data/preflight.sqlite3
+GPU_IMAGE="$deployment_image" docker compose run --rm --no-deps web \
+  gpu-admin migrate-db --source /app/data/preflight.sqlite3 --check --hold-seconds 1800
+```
+
+需要隔离读回时，用 `--output /app/data/candidate.sqlite3` 代替 `--check`。`ready=false` 时按回执里的任务、模板、运行或通知 ID 处理。切换前暂停新提交，让后台完成在途回读和待投递通知，并安排维护窗口内会到期的任务。执行 `docker compose stop web mcp worker`，把 `.env` 的 `GPU_IMAGE` 改为目标摘要，再使用未占用的路径保存切换前备份。安装返回 `ready=true` 后启动 Web 和 MCP。
+
+```bash
+docker compose run --rm --no-deps web \
+  gpu-admin migrate-db --install /app/data/before-cutover.sqlite3 --hold-seconds 1800
+GPU_READ_ONLY=1 docker compose up -d --no-build --pull never --wait web mcp
+```
+
+仅向验收人开放 Web 和 MCP，保持 worker 停止。重新登录 Web，通过现有 Key 读回项目、任务、账单和归档。验收通过且确认启用的通知渠道均已配置后，运行下面的启动复核。若任务或按运行时长关机的规则会进入执行范围，先决定是否改期或暂停。复核返回 `ready=true` 后立即按 `.env` 中的运行模式启动三个服务，并核对健康和业务结果。
+
+```bash
+docker compose run --rm --no-deps web gpu-admin migrate-db --resume-check --hold-seconds 120
+```
+
+验收失败时，停止三个服务，用目标镜像执行 `gpu-admin migrate-db --rollback /app/data/before-cutover.sqlite3`，再换回切换前记录的镜像摘要和 Compose。该入口匹配本次备份，适用于仍在验收且 worker 尚未启动的窗口。恢复服务后再完成入口核对。后台启动后的回退需先核对新增订单、云端操作和通知。 [部署技能](.agents/skills/gpu-deployment/SKILL.md#正式切换与回退)
 
 ### 数据库备份和恢复
 
@@ -201,9 +227,7 @@ docker compose exec web gpu-admin backup /app/data/before-upgrade.sqlite3
 
 如使用自定义访问控制，在调整绑定地址和端口前同步检查防火墙或反代配置。
 
-首次升级到支持网页配置飞书的版本时，在宿主机执行 `install -d -m 0700 -o 10001 -g 10001 secrets/feishu-settings` 后再重建服务。飞书配置由独立的私密目录持久化，随 `secrets/` 单独备份。
-
-保留当前备份后，在 web、mcp 和 worker 均停止的窗口恢复旧数据。恢复会注销原网页登录会话、撤销 MCP Key、启用只读核对并跳过还原时间之前的历史触发。
+保留当前备份后，在 web、mcp 和 worker 均停止的窗口还原同一数据库结构的备份。恢复会注销原网页登录会话、撤销 MCP Key、启用只读核对并跳过还原时间之前的历史触发。
 
 ```bash
 docker compose stop
@@ -230,6 +254,7 @@ docker compose exec web gpu-admin confirm-restore --note '记录已核对的订�
 | --- | --- |
 | 文档、规则、技能说明 | 检查引用和示例，运行 `git diff --check` |
 | 成本汇总逻辑 | `uv run --locked pytest tests/test_dashboard_cost.py`，局部回归可指定单个用例 |
+| SQLite 安装、迁移和回退 | `uv run --locked pytest tests/test_maintenance.py tests/test_database_migration.py tests/test_migration_history.py` |
 | Python 依赖清单或锁文件 | `uv lock --check` |
 | SDK 字段、版本或重试行为 | `uv run --locked python .agents/skills/gpu-change-verification/scripts/check_sdk_contract.py --json` |
 | 前端交互或类型 | 从改动的页面入口验收，涉及类型变化时运行 `npm --prefix frontend run typecheck` |

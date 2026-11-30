@@ -28,7 +28,7 @@ def initialize(conn: Connection) -> None:
         """CREATE TABLE IF NOT EXISTS idle_state (
                project_id TEXT NOT NULL, instance_id TEXT NOT NULL, started_at INTEGER NOT NULL,
                last_sample_at INTEGER NOT NULL, first_idle_at INTEGER, labels TEXT,
-               notified INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project_id,instance_id)
+               PRIMARY KEY(project_id,instance_id)
            )"""
     )
     conn.execute(
@@ -63,7 +63,6 @@ def _save_snapshot(
             data is not None,
         ),
     )
-    conn.execute("DELETE FROM refresh_requests WHERE kind=? AND scope=?", (kind, scope))
     refresh.finish(conn, kind, scope, through_id, timestamp, error)
     storage.record_status(conn, kind, error is None, error)
 
@@ -142,7 +141,7 @@ def _record_idle(
         conn.execute("DELETE FROM idle_state WHERE project_id=? AND instance_id=?", scope)
         return
     saved = conn.execute(
-        """SELECT s.*,e.episode_at,e.threshold,e.warmup_minutes FROM idle_state s LEFT JOIN idle_episodes e
+        """SELECT s.*,e.episode_at,e.threshold,e.warmup_minutes FROM idle_state s JOIN idle_episodes e
                ON e.project_id=s.project_id AND e.instance_id=s.instance_id AND e.started_at=s.started_at
            WHERE s.project_id=? AND s.instance_id=? AND s.started_at=?""",
         (*scope, started_at),
@@ -153,9 +152,7 @@ def _record_idle(
     last_sample = saved["last_sample_at"] if saved else warmup_at - 1
     labels = saved["labels"] if saved else None
     episode_at = saved["episode_at"] if saved else None
-    if saved and saved["threshold"] is None and saved["notified"]:
-        episode_at = _legacy_idle_episode(conn, scope, started_at, first_idle)
-    elif saved and saved["threshold"] is not None and (saved["threshold"], saved["warmup_minutes"]) != (threshold, warmup):
+    if saved and (saved["threshold"], saved["warmup_minutes"]) != (threshold, warmup):
         first_idle = episode_at = None
     for sampled_at, cards in sorted(samples.items()):
         if sampled_at <= last_sample or sampled_at < warmup_at:
@@ -182,11 +179,11 @@ def _record_idle(
         _idle_event(conn, row, episode_at, last_sample, settings)
 
     conn.execute(
-        """INSERT INTO idle_state VALUES (?,?,?,?,?,?,?)
+        """INSERT INTO idle_state VALUES (?,?,?,?,?,?)
            ON CONFLICT(project_id,instance_id) DO UPDATE SET
                started_at=excluded.started_at,last_sample_at=excluded.last_sample_at,
-               first_idle_at=excluded.first_idle_at,labels=excluded.labels,notified=excluded.notified""",
-        (*scope, started_at, last_sample, first_idle, labels, episode_at is not None),
+               first_idle_at=excluded.first_idle_at,labels=excluded.labels""",
+        (*scope, started_at, last_sample, first_idle, labels),
     )
     conn.execute(
         """INSERT INTO idle_episodes VALUES (?,?,?,?,?,?) ON CONFLICT(project_id,instance_id) DO UPDATE SET
@@ -194,20 +191,6 @@ def _record_idle(
                warmup_minutes=excluded.warmup_minutes""",
         (*scope, started_at, episode_at, threshold, warmup),
     )
-
-
-def _legacy_idle_episode(conn: Connection, scope: tuple[str, str], started_at: int, first_idle: int | None) -> int | None:
-    prefix = f"idle:{scope[0]}:{scope[1]}:{started_at}:"
-    row = conn.execute(
-        """SELECT event_id,payload FROM notifications WHERE event_id GLOB 'idle:*'
-           AND json_extract(payload,'$.project_id')=? AND substr(event_id,1,?)=? ORDER BY id DESC LIMIT 1""",
-        (scope[0], len(prefix), prefix),
-    ).fetchone()
-    if row:
-        context = idle_notices.notice_context(row["event_id"], json.loads(row["payload"]))
-        if context:
-            return context.first_idle_at
-    return first_idle
 
 
 class Collector:
@@ -223,23 +206,21 @@ class Collector:
         with storage.connect(self.path) as conn:
             settings = storage.get_settings(conn)
             projects = storage.snapshot(conn, "projects")["data"]
-            pending = {(row["kind"], row["scope"]) for row in conn.execute("SELECT * FROM refresh_requests")}
-            requests = refresh.pending(conn)
-            pending.update(requests)
+            pending = refresh.pending(conn)
             rule_projects = conn.execute("SELECT DISTINCT project_id FROM automation_rules WHERE status='active'").fetchall()
         if self._due("projects", "", settings["catalog_seconds"], timestamp, pending):
-            discovered = self._global_snapshot("projects", self.cloud.projects, requests.get(("projects", ""), 0))
+            discovered = self._global_snapshot("projects", self.cloud.projects, pending.get(("projects", ""), 0))
             if discovered is not None:
                 projects = discovered
         if self._due("catalog", "", settings["catalog_seconds"], timestamp, pending):
-            self._catalog(requests.get(("catalog", ""), 0))
-        for kind, scope in sorted(pending):
+            self._catalog(pending.get(("catalog", ""), 0))
+        for (kind, scope), through_id in sorted(pending.items()):
             if kind == "cfs":
-                self._cfs(scope)
+                self._cfs(scope, through_id)
 
         pool_at = storage.now()
         pool_key = ("pool", "")
-        pool_through_id = requests.get(pool_key, 0)
+        pool_through_id = pending.get(pool_key, 0)
         previous_pool_at = self.last_poll.get(pool_key)
         if previous_pool_at is None or pool_at - previous_pool_at >= availability.SLOT_SECONDS:
             self._pool(pool_at, pool_through_id)
@@ -253,12 +234,12 @@ class Collector:
             project_ids.add(settings["project_id"])
         for project_id in sorted(project_ids):
             if self._due("instances", project_id, settings["collection_seconds"], timestamp, pending):
-                self._instances(project_id, settings, requests.get(("instances", project_id), 0))
+                self._instances(project_id, settings, pending.get(("instances", project_id), 0))
 
         self._trim(timestamp, settings["retention_days"])
 
     def _due(
-        self, kind: str, scope: str, interval: int, timestamp: int, pending: set[tuple[str, str]],
+        self, kind: str, scope: str, interval: int, timestamp: int, pending: dict[tuple[str, str], int],
     ) -> bool:
         key = (kind, scope)
         return key in pending or key not in self.last_poll or timestamp - self.last_poll[key] >= interval
@@ -272,14 +253,13 @@ class Collector:
         with storage.connect(self.path) as conn, storage.transaction(conn):
             _save_snapshot(conn, kind, "", rows, timestamp, error, through_id)
             if kind == "catalog":
-                availability.record_catalog(conn, rows, timestamp)
                 if rows is not None:
                     availability.reconcile_pool_catalog(conn, availability.catalog_pools(rows))
                     watches.sync_bindings(conn)
         self.last_poll[(kind, "")] = timestamp
         return rows
 
-    def _cfs(self, scope: str) -> None:
+    def _cfs(self, scope: str, through_id: int) -> None:
         project_id, region, zone = json.loads(scope)
         with storage.connect(self.path) as conn:
             locations = storage.snapshot(conn, "locations")["data"]
@@ -292,7 +272,7 @@ class Collector:
             rows, error = [], str(failure)
         timestamp = storage.now()
         with storage.connect(self.path) as conn, storage.transaction(conn):
-            _save_snapshot(conn, "cfs", scope, {"checked_at": timestamp, "items": rows}, timestamp, error)
+            _save_snapshot(conn, "cfs", scope, {"checked_at": timestamp, "items": rows}, timestamp, error, through_id)
 
     def _catalog(self, through_id: int) -> None:
         try:
@@ -304,7 +284,6 @@ class Collector:
             _save_snapshot(conn, "locations", "", zones, timestamp, error)
             if zones is None:
                 _save_snapshot(conn, "catalog", "", None, timestamp, error, through_id)
-                availability.record_catalog(conn, None, timestamp)
         if zones is None:
             self.last_poll[("catalog", "")] = timestamp
         else:
@@ -369,7 +348,6 @@ class Collector:
     def _finish_cached_pool_refresh(self, timestamp: int, through_id: int) -> None:
         with storage.connect(self.path) as conn, storage.transaction(conn):
             error = storage.snapshot(conn, "pool")["error"]
-            conn.execute("DELETE FROM refresh_requests WHERE kind='pool' AND scope=''")
             refresh.finish(conn, "pool", "", through_id, timestamp, error)
 
     def _instances(self, project_id: str, settings: dict, through_id: int) -> None:
@@ -486,11 +464,6 @@ class Collector:
                 "DELETE FROM metrics WHERE rowid IN (SELECT rowid FROM metrics WHERE sampled_at<? LIMIT 5000)",
                 (cutoff,),
             ).rowcount
-            stock = conn.execute(
-                """DELETE FROM stock_history WHERE rowid IN
-                   (SELECT rowid FROM stock_history WHERE sampled_at<? LIMIT 5000)""",
-                (cutoff,),
-            ).rowcount
             refresh.trim(conn, cutoff)
-        if max(metrics, stock) < 5000:
+        if metrics < 5000:
             self.last_trim = timestamp

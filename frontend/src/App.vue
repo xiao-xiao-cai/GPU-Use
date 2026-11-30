@@ -35,7 +35,7 @@ function selectInstanceTab(tab: string) {
   location.hash = 'instances' + query({ project: projectId.value, view: tab === 'current' ? undefined : tab })
 }
 const watchId = computed(() => routeQuery.value.get('watch') ?? '')
-const watchSpec = computed(() => routeQuery.value.get('spec') ?? '')
+const catalogSpecId = computed(() => routeQuery.value.get('catalog_spec_id') ?? '')
 const catalogFilter = computed(() => routeQuery.value.get('tab') === 'catalog' ? {
   gpuModel: routeQuery.value.get('gpu_model') ?? '', region: routeQuery.value.get('region') ?? '',
   zone: routeQuery.value.get('zone') ?? '', instanceType: routeQuery.value.get('instance_type') ?? '',
@@ -280,14 +280,15 @@ onUnmounted(() => {
 <template>
   <ElConfigProvider :locale="zhCn">
     <main v-if="!session?.authenticated" class="login-shell">
-      <section class="login-panel">
+      <section class="login-panel" aria-labelledby="login-title">
         <div class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
-        <h1>GPU 实验管理台</h1>
+        <h1 id="login-title">GPU 实验管理台</h1>
         <ElAlert v-if="loginError" :title="loginError" type="error" show-icon :closable="false" />
         <ElSkeleton v-if="checkingSession" :rows="2" animated aria-label="正在检查会话" />
         <ElButton v-else-if="!session" @click="checkSession">重新连接</ElButton>
         <div v-else-if="!session.initialized" class="initialization">
-          <p>管理员尚未初始化。请在宿主机终端运行 <code>docker compose exec web gpu-admin init</code>。</p>
+          <p>管理员尚未初始化。</p>
+          <code>docker compose exec web gpu-admin init</code>
           <ElButton @click="checkSession">检查初始化状态</ElButton>
         </div>
         <ElForm v-else label-position="top" @submit.prevent="login">
@@ -314,8 +315,8 @@ onUnmounted(() => {
           <ElButton class="mobile-menu" :icon="Menu" aria-label="打开管理台菜单"
             aria-haspopup="dialog" :aria-expanded="menuOpen" @click="menuOpen = true">菜单</ElButton>
           <div class="project-picker">
-            <span>项目</span>
-            <ElSelect aria-label="当前项目" :model-value="projectId" :loading="projectsLoading"
+            <label for="current-project">项目</label>
+            <ElSelect id="current-project" aria-label="当前项目" :model-value="projectId" :loading="projectsLoading"
               :placeholder="projectsLoading ? '载入中…' : '选择项目'" :disabled="!projects.data.length"
               @change="switchProject">
               <ElOption v-for="project in projects.data" :key="project.id"
@@ -358,7 +359,7 @@ onUnmounted(() => {
           <DashboardPage v-else-if="page === 'dashboard'" :project-id="projectId" :route-query="routeQuery" :settings="settings" />
           <InventoryPage v-else-if="page === 'inventory'" :project-id="projectId"
             :detail-key="routeQuery.get('item') ?? undefined" :spot-link="routeQuery.get('spot') === '1'"
-            :watch-id="watchId" :watch-spec="watchSpec" :catalog-filter="catalogFilter" :show-watches="routeQuery.get('tab') === 'watch'" />
+            :watch-id="watchId" :catalog-spec-id="catalogSpecId" :catalog-filter="catalogFilter" :show-watches="routeQuery.get('tab') === 'watch'" />
           <section v-else-if="!projectId" class="panel">
             <h1>{{ page === 'tasks' ? '任务中心' : '实例总览' }}</h1>
             <ElSkeleton v-if="projectsLoading" animated :rows="2" aria-label="正在读取项目" />

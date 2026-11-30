@@ -46,9 +46,10 @@ def test_channel_retry_does_not_recreate_site_event(tmp_path, monkeypatch):
 
 
 def test_feishu_delivery_checks_signature_keyword_and_business_receipt(tmp_path, monkeypatch):
-    (tmp_path / "feishu_webhook_url").write_text("https://open.feishu.cn/open-apis/bot/v2/hook/stub")
-    (tmp_path / "feishu_sign_secret").write_text("secret-stub")
-    (tmp_path / "feishu_keyword").write_text("训练告警")
+    save_feishu_settings(tmp_path, {
+        "mode": "webhook", "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/stub",
+        "signing_secret": "secret-stub", "keyword": "训练告警",
+    })
     monkeypatch.setattr("gpu_console.adapters.notifications.time.time", lambda: 1000)
     replies = iter([{"code": 0}, {"code": False}, {"code": 19024}])
 

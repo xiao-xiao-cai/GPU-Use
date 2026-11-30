@@ -107,7 +107,6 @@ class CapacityCollector:
                                    checked_at, max(now + interval, checked_at), error):
                 return
             for watch_id, key, through_id in receipts:
-                conn.execute("DELETE FROM refresh_requests WHERE kind='stock' AND scope=?", (watch_id,))
                 refresh.finish(conn, "stock", watch_id, through_id, checked_at,
                                error or ("平台未明确返回该规格是否可租" if results[key] is None else None))
             watches.observe(conn, checked_at, project_id=target.project_id, spec_ids=target.members)
@@ -119,17 +118,15 @@ class CapacityCollector:
             WITH pending AS (
                 SELECT scope,MAX(id) AS through_id FROM refresh_outcomes
                 WHERE kind='stock' AND finished_at IS NULL GROUP BY scope
-                UNION ALL SELECT scope,0 FROM refresh_requests WHERE kind='stock'
-            ), requests AS (SELECT scope,MAX(through_id) AS through_id FROM pending GROUP BY scope)
+            )
             SELECT r.*,b.project_id,b.catalog_spec_id,
                    EXISTS(SELECT 1 FROM watches WHERE id=r.scope) AS watch_exists
-            FROM requests r LEFT JOIN catalog_watch_bindings b ON b.watch_id=r.scope
+            FROM pending r LEFT JOIN catalog_watch_bindings b ON b.watch_id=r.scope
         """).fetchall():
             key = row["catalog_spec_id"]
             if key not in combos or not catalog.project_known(conn, row["project_id"]):
                 error = "请重新绑定平台目录规格" if row["watch_exists"] else "关注项已删除"
                 refresh.finish(conn, "stock", row["scope"], row["through_id"], now, error)
-                conn.execute("DELETE FROM refresh_requests WHERE kind='stock' AND scope=?", (row["scope"],))
                 continue
             identity = row["project_id"], capacity.scope(combos[key])
             grouped.setdefault(identity, []).append((row["scope"], key, row["through_id"]))
@@ -169,7 +166,6 @@ class CapacityCollector:
                                  (target.error, *identity))
                 for watch_id, _, through_id in receipts:
                     refresh.finish(conn, "stock", watch_id, through_id, now, target.error)
-                    conn.execute("DELETE FROM refresh_requests WHERE kind='stock' AND scope=?", (watch_id,))
                 continue
             next_at = now if changed else old["next_at"]
             if receipts and not changed:

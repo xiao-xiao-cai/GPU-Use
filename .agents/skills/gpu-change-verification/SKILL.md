@@ -15,14 +15,15 @@ allowed-tools: Read, Glob, Grep, Bash, Write, Edit
 | --- | --- | --- |
 | L0 规则与文档 | 文档、技能、规则或格式配置 | 检查元数据、引用、命令和示例。涉及格式配置时核对实际 Git 属性，涉及可执行脚本时运行对应的模拟测试。 |
 | L1 单模块 | 局部算法、格式化、单个页面或组件 | 后端指定 pytest 用例或文件。前端使用已有组件测试和受影响页面的验收操作，涉及类型变化时运行 `npm --prefix frontend run typecheck`。 |
-| L2 跨模块与共享边界 | API 契约、数据库迁移、worker 状态、SDK 或共享组件 | 沿调用链合并受影响的定向测试。迁移覆盖旧库升级，任务状态覆盖失败和重试，SDK 核对实际模拟传输。涉及前端打包、依赖、入口或构建配置时运行 `npm --prefix frontend run build`。 |
+| L2 跨模块与共享边界 | API 契约、SQLite 结构、worker 状态、SDK 或共享组件 | 沿调用链合并受影响的定向测试。结构变更覆盖空库启动及历史记录读回，维护入口另测切换、阻塞和回退。任务状态覆盖失败和重试，SDK 核对模拟传输。涉及打包、依赖、入口或构建配置时运行 `npm --prefix frontend run build`。 |
 
 1. 查看本次提交的差异及实际调用方，从业务入口找能验证改动的现有用例。修复回归时先找能区分修复前后行为的输入。合并多个独立改动各自需要的用例，新增测试聚焦已有用例遗漏的具体风险。
 2. pytest 命令带明确的用例或文件路径。失败时先定位原因，再沿发现的影响扩大到相邻用例。全量回归仅在用户明确要求时执行。
 3. 复用已就绪的环境。Python 清单或锁文件变动时运行 `uv lock --check`，前端依赖清单或锁文件变动时核对两者一致。需要准备或更新环境时，按项目锁文件执行 `uv sync --locked` 或 `npm --prefix frontend ci`。
 
 - 只改成本汇总的费率更新逻辑时，运行 `uv run --locked pytest tests/test_dashboard_cost.py::test_rate_change_rebuilds_only_affected_days_and_retains_newer_revision`。成本接口字段影响 Web 和 MCP 时，选 `tests/test_dashboard_cost.py::test_cost_and_rental_web_mcp_match_and_require_project_scope`，页面消费该字段时再从对应页面复测。
-- 按本次风险选边界用例。前端异步状态关注有效零值、缺失数据、迟到响应和卸载。后端任务或持久化关注重复提交、部分失败、重启和旧数据。SDK 关注请求字段、响应过滤和失败后的发送次数。
+- 按本次风险选边界用例。页面入口检查窄屏主操作、键盘焦点、有效零值、缺失数据和迟到响应。后端任务或持久化关注重复提交、部分失败、重启和历史记录。Agent 入口检查工具发现、输入约束、项目归属和结构化回读。SDK 关注请求字段、响应过滤和失败后的发送次数。
+- SQLite 维护入口运行 `uv run --locked pytest tests/test_maintenance.py tests/test_database_migration.py tests/test_migration_history.py`。用独立合成库验证转换与回退，核对源副本、记录标识、权限和重启结果。
 
 ## 离线 SDK 校验
 

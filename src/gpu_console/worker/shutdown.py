@@ -295,7 +295,8 @@ def review_shutdown(runner: "TaskRunner", run: dict) -> None:
             and previous.get("shutdown_observation", {}).get("managed") is True
             and original >= storage.get_settings(conn).get("feishu_policy_since", 0)
         ):
-            runner._emit(conn, current, detail, previous, "shutdown-confirmed", policy_event="instance_stopped", legacy=False)
+            runner._emit(conn, current, detail, previous, "shutdown-confirmed",
+                         policy_event="instance_stopped", include_task_channels=False)
 
 
 def review_cancel_shutdown(runner: "TaskRunner", run: dict) -> None:

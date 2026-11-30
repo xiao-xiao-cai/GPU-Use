@@ -379,18 +379,17 @@ def test_unverifiable_metered_orders_and_missing_rates_do_not_turn_into_zero_est
     web, db, now = console
     day = MIDNIGHT + 900
     now[0] = day
-    priced, manual, unknown = INSTANCE["id"], "manual", "unknown"
+    priced, free, unknown = INSTANCE["id"], "free", "unknown"
     paid_order = Order("1234", "Default", "no-service-window", "OT_POSTPAID_PAYMENT", priced, "uhost", None, "Post",
                        day, None, None, (50, 50, 0, 0))
     with storage.connect(db) as conn, storage.transaction(conn):
-        for key, price in ((priced, "12"), (manual, None), (unknown, None)):
+        for key, price in ((priced, "12"), (free, "0"), (unknown, None)):
             _cost_intervals(conn, key, MIDNIGHT, day, price=price)
-        conn.execute("INSERT INTO dashboard_cost_manual_rates VALUES (?,?,?,?)", (PROJECT, manual, MIDNIGHT, "0"))
         billing.publish(conn, PROJECT, CYCLE, day, day, "1234", ["Default"], [(paid_order, "compute", priced)])
     estimate = web.get("/api/dashboard/costs", params={"project_id": PROJECT, "range": "today"}).json()["today_estimate"]
     assert estimate["status"] == "review" and estimate["review_resource_count"] == 1
     assert estimate["unpriced_instance_hours"] == 0.25 and estimate["storage_cny"] is None
-    assert estimate["instances"][manual]["compute_cny"] == "0.0000"
+    assert estimate["instances"][free]["compute_cny"] == "0.0000"
     assert estimate["instances"][unknown]["compute_cny"] is None
     assert estimate["instances"][priced]["compute_cny"] is None
 

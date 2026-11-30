@@ -7,16 +7,15 @@ from uuid import uuid4
 
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic.json_schema import SkipJsonSchema
 
 from gpu_console import storage
 from gpu_console.api.resources import configured_feishu
 from gpu_console.application import instance_quotes, instance_release
 from gpu_console.application.purchase_options import create_options
 from gpu_console.application.task_config import BootMode, CardlessSpec
-from gpu_console.application.tasks import TaskStore
+from gpu_console.application.tasks import RunState, TaskStore
 from gpu_console.config import Config
-from gpu_console.mcp.common import issue_preview, mutate, read_preview, require_manager
+from gpu_console.mcp.common import RequestId, issue_preview, mutate, read_preview, require_manager
 from gpu_console.mcp.server import ConsoleMCPServer
 
 Id = Annotated[str, Field(min_length=1, max_length=100)]
@@ -29,7 +28,7 @@ QuoteState = Literal["queued", "ready", "failed", "expired", "used"]
 class QuoteDisk(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    purpose: Literal["system", "data"]
+    purpose: Literal["data"]
     type: Id
     size_gb: int = Field(strict=True, ge=1, le=1_000_000)
 
@@ -43,11 +42,10 @@ class InstanceSpec(BaseModel):
     gpu: int = Field(strict=True, ge=1, le=64)
     cpu: int = Field(strict=True, ge=1, le=4096)
     memory_gb: int = Field(strict=True, ge=1, le=65536)
-    cpu_platform: SkipJsonSchema[Id | None] = None
     image_id: Id
     charge_type: Literal["Postpay", "Spot", "Day", "Month"]
     quantity: int | None = Field(default=None, strict=True, ge=1, le=3650, description="按天或包月时必填的计费周期数")
-    disks: list[QuoteDisk] = Field(default_factory=list, max_length=10, description="可选数据盘，系统盘由服务器解析")
+    disks: list[QuoteDisk] = Field(default_factory=list, max_length=9, description="可选数据盘，系统盘由平台配置")
     shared_storage: dict | None = None
 
 
@@ -55,7 +53,7 @@ class RunReceipt(TypedDict):
     run_id: str
     project_id: str
     instance_id: str | None
-    state: str
+    state: RunState
     phase: str | None
     reason: str | None
 
@@ -175,13 +173,13 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
                 "expires_in_seconds": 300}
 
     @server.scoped_tool("manage", name=PurchaseRetryOperation, annotations=destructive)
-    def submit_instance_purchase_request(project_id: Id, preview_id: Id, request_id: Id) -> RunReceipt:
-        """经用户确认后提交实例购买申请。它可在预览上限内购买一台实例及已授权的存储变更。"""
+    def submit_instance_purchase_request(project_id: Id, preview_id: Id, request_id: RequestId) -> RunReceipt:
+        """经用户确认后提交购买申请，可在预览上限内购买一台实例及已授权的存储变更。用 gpu_get_run 查看 run_id 的结果。"""
         def submit(conn: Connection) -> RunReceipt:
             snapshot = read_preview(conn, PurchaseRetryOperation, preview_id)["snapshot"]
             if snapshot["project_id"] != project_id:
                 raise ValueError("预览与指定项目不符")
-            store = TaskStore(config.db, feishu_configured=lambda db: configured_feishu(config, db)[1])
+            store = TaskStore(config.db, feishu_configured=lambda _conn: configured_feishu(config)[1])
             return _run_receipt(store.submit_purchase_retry_snapshot(
                 snapshot, f"mcp:{uuid4().hex}", read_only=config.read_only,
             ))
@@ -189,8 +187,8 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
         return mutate(config, PurchaseRetryOperation, request_id, {"project_id": project_id, "preview_id": preview_id}, submit)
 
     @server.scoped_tool("manage", name="gpu_request_instance_quote", annotations=write)
-    def request_instance_quote(project_id: Id, spec: InstanceSpec, request_id: Id) -> QuoteReceipt:
-        """排队获取单台 GPU 实例的库存和实时报价。以返回的 quote_id 查询报价，再经用户确认提交购买。"""
+    def request_instance_quote(project_id: Id, spec: InstanceSpec, request_id: RequestId) -> QuoteReceipt:
+        """排队核对单台实例的库存和报价。将 quote_id 传给 gpu_get_instance_quote，再经用户确认提交购买。"""
         options = spec.model_dump(exclude_none=True)
 
         def create_quote(conn: Connection) -> dict:
@@ -209,15 +207,15 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
 
     @server.scoped_tool("manage", name="gpu_create_instance", annotations=destructive)
     def create_instance(
-        project_id: Id, quote_id: Id, confirmed_price: Id, request_id: Id,
+        project_id: Id, quote_id: Id, confirmed_price: Id, request_id: RequestId,
         channels: list[Literal["site", "feishu", "email"]] | None = None, email: str | None = None,
     ) -> RunReceipt:
-        """按用户确认的单台实例报价提交付费创建。confirmed_price 必须与报价中的金额字符串一致。返回运行 ID。"""
+        """按用户确认的报价提交付费创建。confirmed_price 须与报价金额字符串一致。用 gpu_get_run 查看 run_id 的结果。"""
         def submit(conn: Connection) -> dict:
             quote = _get_quote(conn, project_id, quote_id)
             if quote["price"] != confirmed_price:
                 raise ValueError("确认金额与报价不一致，请重新核对报价")
-            store = TaskStore(config.db, feishu_configured=lambda db: configured_feishu(config, db)[1])
+            store = TaskStore(config.db, feishu_configured=lambda _conn: configured_feishu(config)[1])
             return _run_receipt(store.submit_purchase(
                 quote_id, f"mcp:{uuid4().hex}", read_only=config.read_only, channels=channels, email=email,
             ))
@@ -228,40 +226,43 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
         return mutate(config, "create_instance", request_id, payload, submit)
 
     @server.scoped_tool("manage", name="gpu_start_instance", annotations=write)
-    def start_instance(project_id: Id, instance_id: Id, request_id: Id,
+    def start_instance(project_id: Id, instance_id: Id, request_id: RequestId,
                        boot_mode: BootMode | None = None,
                        without_gpu_spec: CardlessSpec | None = None) -> RunReceipt:
-        """请求启动现有实例。默认有卡；无卡需选择实例可用的配置。实际运行模式和结果以回读为准。"""
+        """提交开机，默认有卡。无卡需选择实例可用的配置。用 gpu_get_run 查看 run_id 实际运行模式和结果。"""
         fields = {key: value for key, value in {"boot_mode": boot_mode, "without_gpu_spec": without_gpu_spec}.items()
                   if value is not None and (key != "boot_mode" or value != "with_gpu")}
         return _action(config, project_id, instance_id, "start", request_id, **fields)
 
     @server.scoped_tool("manage", name="gpu_stop_instance", annotations=destructive)
-    def stop_instance(project_id: Id, instance_id: Id, request_id: Id) -> RunReceipt:
-        """请求关机并停止本实例当前尚未提交的预约开机尝试。返回运行 ID。"""
+    def stop_instance(project_id: Id, instance_id: Id, request_id: RequestId) -> RunReceipt:
+        """提交关机并停止本实例尚未提交的预约开机尝试。用 gpu_get_run 查看 run_id 的结果。"""
         return _action(config, project_id, instance_id, "stop", request_id)
 
     @server.scoped_tool("manage", name="gpu_reboot_instance", annotations=destructive)
-    def reboot_instance(project_id: Id, instance_id: Id, request_id: Id) -> RunReceipt:
-        """请求重启一台运行中的实例。重启可能中断训练和连接。返回运行 ID。"""
+    def reboot_instance(project_id: Id, instance_id: Id, request_id: RequestId) -> RunReceipt:
+        """提交重启，可能中断训练和连接。用 gpu_get_run 查看 run_id 的结果。"""
         return _action(config, project_id, instance_id, "reboot", request_id)
 
     @server.scoped_tool("manage", name="gpu_rename_instance", annotations=write)
-    def rename_instance(project_id: Id, instance_id: Id, expected_name: Id, name: Id, request_id: Id) -> RunReceipt:
-        """请求把指定实例改为新名称，并在后台核对原名称。名称长度限制为 63 字符。"""
+    def rename_instance(
+        project_id: Id, instance_id: Id, expected_name: Annotated[str, Field(min_length=1, max_length=200)],
+        name: Annotated[str, Field(min_length=1, max_length=63)], request_id: RequestId,
+    ) -> RunReceipt:
+        """提交重命名，后台核对原名称。新名称最多 63 字符。用 gpu_get_run 查看 run_id 的结果。"""
         return _action(config, project_id, instance_id, "rename", request_id, name=name, expected_name=expected_name)
 
     @server.scoped_tool("manage", name="gpu_schedule_instance_shutdown", annotations=destructive)
     def schedule_shutdown(
-        project_id: Id, instance_id: Id, stop_at: Timestamp, request_id: Id, expected_stop_at: Timestamp | None = None,
+        project_id: Id, instance_id: Id, stop_at: Timestamp, request_id: RequestId, expected_stop_at: Timestamp | None = None,
     ) -> RunReceipt:
-        """设置云平台关机预约，时间为 Unix 秒。替换现有预约时给出实际确认过的原预约时间。"""
+        """提交平台关机预约，时间为 Unix 秒。替换时给出确认过的原预约时间。用 gpu_get_run 查看 run_id 的结果。"""
         return _action(config, project_id, instance_id, "shutdown", request_id,
                        shutdown_at=stop_at, replace=expected_stop_at is not None, expected_stop_at=expected_stop_at)
 
     @server.scoped_tool("manage", name="gpu_cancel_instance_shutdown", annotations=write)
-    def cancel_shutdown(project_id: Id, instance_id: Id, expected_stop_at: Timestamp, request_id: Id) -> RunReceipt:
-        """取消与用户确认时间相符的云平台关机预约，保留其他预约。返回运行 ID。"""
+    def cancel_shutdown(project_id: Id, instance_id: Id, expected_stop_at: Timestamp, request_id: RequestId) -> RunReceipt:
+        """提交取消用户确认的关机预约，保留其他预约。用 gpu_get_run 查看 run_id 的结果。"""
         return _action(config, project_id, instance_id, "cancel_shutdown", request_id, expected_stop_at=expected_stop_at)
 
     @server.scoped_tool("manage", name="gpu_prepare_instance_release", annotations=read)
@@ -285,8 +286,8 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
         return result
 
     @server.scoped_tool("manage", name=ReleaseOperation, annotations=destructive)
-    def release_instance(project_id: Id, instance_id: Id, preview_id: Id, request_id: Id) -> RunReceipt:
-        """按用户确认的预览提交一台指定实例的释放。返回运行 ID，通过回读确认已受理与实际结果。"""
+    def release_instance(project_id: Id, instance_id: Id, preview_id: Id, request_id: RequestId) -> RunReceipt:
+        """按用户确认的预览提交释放一台实例。用 gpu_get_run 查看 run_id 的受理与回读结果。"""
         def submit(conn: Connection) -> dict:
             preview = read_preview(conn, ReleaseOperation, preview_id)
             instance = preview["instance"]

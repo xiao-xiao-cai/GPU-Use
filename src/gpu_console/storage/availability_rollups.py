@@ -2,22 +2,20 @@
 
 from sqlite3 import Connection, Row
 
-from gpu_console import storage
 from gpu_console.storage.availability import pool_inventory, slot_start
 
 HOUR_SECONDS = 3600
 SOURCES = {
     "pool": ("availability_pool_samples", "item_id", "remaining_cards", "s.provider_updated_at"),
     "capacity": ("capacity_samples", "key", "available", "s.observed_at"),
-    "watch": ("availability_watch_samples", "watch_id", "available", "s.observed_at"),
-    "catalog": ("availability_catalog_samples", "key", "available", "r.observed_at"),
 }
 
 
 def initialize(conn: Connection) -> None:
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS availability_hourly_counts (
-            source TEXT NOT NULL, key TEXT NOT NULL, hour INTEGER NOT NULL, value INTEGER NOT NULL,
+            source TEXT NOT NULL CHECK(source IN ('pool','capacity')),
+            key TEXT NOT NULL, hour INTEGER NOT NULL, value INTEGER NOT NULL,
             count INTEGER NOT NULL CHECK(count>0), PRIMARY KEY(source,key,hour,value)
         );
     """)
@@ -44,17 +42,6 @@ def initialize(conn: Connection) -> None:
             BEGIN {decrease} {increase} END;
         """)
 
-    with storage.transaction(conn):
-        if not conn.execute("INSERT OR IGNORE INTO availability_migrations VALUES ('hourly-counts-v1')").rowcount:
-            return
-        conn.execute("DELETE FROM availability_hourly_counts")
-        for source, (table, key, value, _) in SOURCES.items():
-            conn.execute(
-                f"""INSERT INTO availability_hourly_counts
-                    SELECT ?,{key},slot / {HOUR_SECONDS} * {HOUR_SECONDS} AS hour,{value},COUNT(*)
-                    FROM {table} WHERE {value} IS NOT NULL GROUP BY {key},hour,{value}""", (source,),
-            )
-
 
 def distribution(
     conn: Connection, source: str, key: str, since: int, now: int, *, hourly: bool,
@@ -63,11 +50,8 @@ def distribution(
     if since > now:
         return []
     table, key_field, value, observed = SOURCES[source]
-    raw_from = f"{table} s"
-    if source == "catalog":
-        raw_from += " JOIN availability_catalog_rounds r ON r.slot=s.slot"
     raw = f"""SELECT s.slot / {HOUR_SECONDS} * {HOUR_SECONDS} AS hour,s.{value} AS value,COUNT(*) AS count
-              FROM {raw_from} WHERE s.{key_field}=? AND s.slot BETWEEN ? AND ?
+              FROM {table} s WHERE s.{key_field}=? AND s.slot BETWEEN ? AND ?
                 AND {observed} BETWEEN ? AND ? AND s.{value} IS NOT NULL GROUP BY hour,s.{value}"""
     first_full = (since + HOUR_SECONDS - 1) // HOUR_SECONDS * HOUR_SECONDS
     after_full = (now + 1) // HOUR_SECONDS * HOUR_SECONDS

@@ -1,4 +1,3 @@
-import hashlib
 import json
 import subprocess
 import sys
@@ -249,31 +248,3 @@ def test_web_key_lifecycle_permissions_and_service_split(tmp_path, monkeypatch):
         now[0] = readonly["key"]["expires_at"]
         assert rpc(mcp, "tools/list", token=readonly["token"]).status_code == 401
         assert "gpu_ssh_open" in tools(terminal["token"])
-
-
-def test_migrated_singleton_keeps_identity_but_cannot_revive_on_rollback(tmp_path):
-    cfg = Config(tmp_path / "data", tmp_path / "secrets", tmp_path / "static", False, False)
-    cfg.data_dir.mkdir()
-    key_id = "a" * 32
-    legacy = "gpu_mcp_" + "A" * 43
-    with storage.connect(cfg.db) as conn:
-        conn.execute("""
-            CREATE TABLE mcp_credentials(
-                id INTEGER PRIMARY KEY CHECK(id=1), credential_id TEXT NOT NULL,
-                token_hash TEXT NOT NULL, created_at INTEGER NOT NULL
-            )
-        """)
-        conn.execute("INSERT INTO mcp_credentials VALUES (1,?,?,?)", (
-            key_id, hashlib.sha256(legacy.encode()).hexdigest(), 42,
-        ))
-    storage.initialize(cfg.db)
-    storage.initialize(cfg.db)
-    principal = auth.authenticate(cfg.db, legacy)
-    assert (principal.credential_id, principal.key_id, principal.manage, principal.ssh) == (key_id, key_id, True, True)
-    with storage.connect(cfg.db) as conn, storage.transaction(conn):
-        assert len(auth.list_keys(conn)) == 1
-        assert auth.get_key(conn, key_id)["name"] == "旧版 MCP Key"
-        assert conn.execute("SELECT * FROM mcp_credentials WHERE id=1").fetchone() is None
-        auth.revoke(conn, key_id)
-    storage.initialize(cfg.db)
-    assert auth.authenticate(cfg.db, legacy) is None

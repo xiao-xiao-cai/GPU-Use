@@ -36,9 +36,6 @@ def initialize(conn: Connection) -> None:
             observed_at INTEGER, PRIMARY KEY(scope,source)
         );
     """)
-    with storage.transaction(conn):
-        for row in conn.execute("SELECT scope,data FROM snapshots WHERE kind='instances' AND success_at IS NOT NULL"):
-            record_gpu_boot_specs(conn, row["scope"], json.loads(row["data"]), legacy=True)
 
 
 def key(spec: dict) -> str:
@@ -49,21 +46,16 @@ def _complete_gpu_compute(spec: dict) -> bool:
     return all(type(spec.get(field)) is int and spec[field] > 0 for field in GPU_COMPUTE_FIELDS)
 
 
-def record_gpu_boot_specs(conn: Connection, project_id: str, rows: list[dict], *, legacy: bool = False) -> None:
+def record_gpu_boot_specs(conn: Connection, project_id: str, rows: list[dict]) -> None:
     records = []
     for instance in rows:
         identity = tuple(instance.get(field) for field in INSTANCE_IDENTITY)
         if (instance.get("project_id", project_id) != project_id or not all(identity[:-1])
-                or instance.get("state") in instance_history.TERMINAL):
+                or instance.get("state") in instance_history.TERMINAL or instance.get("gpu_mode") == "without_gpu"):
             continue
-        spec = instance
-        if legacy and instance.get("gpu") in (None, 0):
-            spec = instance.get("gpu_boot_spec") or {}
-        elif instance.get("gpu_mode") == "without_gpu":
-            continue
-        if _complete_gpu_compute(spec):
-            compute = tuple(spec.get(field) for field in (*GPU_COMPUTE_FIELDS, "cpu_platform"))
-            records.append((project_id, *identity, *compute, legacy))
+        if _complete_gpu_compute(instance):
+            compute = tuple(instance.get(field) for field in (*GPU_COMPUTE_FIELDS, "cpu_platform"))
+            records.append((project_id, *identity, *compute))
 
     conn.executemany("""
         INSERT INTO instance_gpu_boot_specs (
@@ -72,7 +64,7 @@ def record_gpu_boot_specs(conn: Connection, project_id: str, rows: list[dict], *
         ON CONFLICT(project_id,instance_id) DO UPDATE SET
             region=excluded.region, zone=excluded.zone, gpu_model=excluded.gpu_model, create_time=excluded.create_time,
             gpu=excluded.gpu, cpu=excluded.cpu, memory_gb=excluded.memory_gb, cpu_platform=excluded.cpu_platform
-        WHERE NOT ? AND (region,zone,gpu_model,create_time,gpu,cpu,memory_gb,cpu_platform) IS NOT
+        WHERE (region,zone,gpu_model,create_time,gpu,cpu,memory_gb,cpu_platform) IS NOT
             (excluded.region,excluded.zone,excluded.gpu_model,excluded.create_time,
              excluded.gpu,excluded.cpu,excluded.memory_gb,excluded.cpu_platform)
     """, records)

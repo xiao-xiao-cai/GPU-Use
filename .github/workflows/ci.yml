@@ -42,7 +42,7 @@ jobs:
         run: |
           uv lock --check
           uv sync --locked
-          uv run --locked pytest tests/test_task_runner.py tests/test_billing.py tests/test_mcp_transport.py tests/test_ssh_sessions.py tests/test_maintenance.py tests/test_deployment_image_cleanup.py
+          uv run --locked pytest tests/test_task_runner.py tests/test_billing.py tests/test_mcp_transport.py tests/test_mcp_workflows.py tests/test_ssh_sessions.py tests/test_maintenance.py tests/test_database_migration.py tests/test_migration_history.py tests/test_deployment_image_cleanup.py
           uv run --locked python .agents/skills/gpu-change-verification/scripts/check_sdk_contract.py --json
       - name: Verify frontend
         working-directory: frontend

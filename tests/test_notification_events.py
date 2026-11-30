@@ -1,3 +1,6 @@
+import json
+
+from capacity_fixtures import record_capacity
 from gpu_console import storage
 from gpu_console.application.tasks import TaskStore
 from gpu_console.worker.collection import _idle_event
@@ -6,10 +9,14 @@ from gpu_console.worker.tasks import TaskRunner
 SPEC = {
     "zones": [{"region": "r", "zone": "z"}],
     "gpu_model": "5090", "gpu": 1, "cpu": 8, "memory_gb": 16,
-    "cpu_platform": "Intel/Auto", "image_id": "image",
     "charge_type": "Postpay",
-    "disks": [{"purpose": "system", "type": "CLOUD_SSD", "size_gb": 100}],
 }
+
+
+def catalog_listing(zone):
+    return zone | {"gpu_model": SPEC["gpu_model"], "instance_type": "uhost", "specs": [{
+        key: SPEC[key] for key in ("gpu", "cpu", "memory_gb")
+    }]}
 
 
 def test_event_choices_are_pinned_to_runs_and_mute_only_the_notice(tmp_path):
@@ -17,6 +24,10 @@ def test_event_choices_are_pinned_to_runs_and_mute_only_the_notice(tmp_path):
     storage.initialize(database)
     moment = [1000]
     store = TaskStore(database, clock=lambda: moment[0])
+    with storage.connect(database) as conn:
+        conn.execute("INSERT INTO snapshots VALUES ('catalog','',?,1000,NULL)",
+                     (json.dumps([catalog_listing(SPEC["zones"][0])]),))
+        record_capacity(conn, "p", ("r", "z", SPEC["gpu_model"], "uhost"), {(1, 8, 16): True}, moment[0])
     task = {
         "kind": "stock", "name": "库存", "project_id": "p", "schedule": {"type": "once", "at": 2000},
         "config": SPEC, "channels": ["feishu"], "window_seconds": 30,

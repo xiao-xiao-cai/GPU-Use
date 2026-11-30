@@ -23,9 +23,10 @@ from test_dashboard_api import call_tool, seed_watch_catalog
 MIDNIGHT = int(datetime(2026, 11, 23, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp())
 
 
-def _cost_intervals(conn, instance_id, start, end, *, price="8.2", load=1.0, low_cards=("1", "2", "3")):
+def _cost_intervals(conn, instance_id, start, end, *, price="8.2", load=1.0, low_cards=("1", "2", "3"),
+                    boot=MIDNIGHT - 600):
     conn.executemany(dashboard_cost.INSERT_INTERVAL, [
-        (PROJECT, instance_id, at, at + 60, MIDNIGHT - 600, instance_id, "4090", 4, "Postpay",
+        (PROJECT, instance_id, at, at + 60, boot, instance_id, "4090", 4, "Postpay",
          price, load, json.dumps(low_cards) if load is not None else None, 1, 1, 0, 0)
         for at in range(start, end, 60)
     ])
@@ -38,7 +39,7 @@ def test_cost_daily_backfill_reuses_totals_and_reclassifies_previous_day(tmp_pat
     settled = MIDNIGHT + 1800
     with storage.connect(db) as conn, storage.transaction(conn):
         _cost_intervals(conn, "mixed", MIDNIGHT - 600, early)
-        # Simulate history from before the queue existed.
+        # Rebuild materialized totals from the persisted observations.
         dashboard_cost_rollups.reset(conn)
     assert dashboard_cost_rollups.refresh(db, early, limit=1) == 1
     with storage.connect(db) as conn:
@@ -85,30 +86,24 @@ def test_rate_change_rebuilds_only_affected_days_and_retains_newer_revision(tmp_
     db = tmp_path / "rollups.sqlite3"
     storage.initialize(db)
     now = MIDNIGHT + 1800
+    boot = MIDNIGHT - 2400
     with storage.connect(db) as conn, storage.transaction(conn):
         for name in ("changed", "other"):
-            _cost_intervals(conn, name, MIDNIGHT - 1200, MIDNIGHT, price=None)
-            _cost_intervals(conn, name, MIDNIGHT, now, price=None)
-        dashboard_cost.save_rate(
-            conn, PROJECT, "changed", dashboard_cost.ManualRate(effective_at=MIDNIGHT, hourly_rate=12), now,
-        )
+            _cost_intervals(conn, name, MIDNIGHT - 1200, MIDNIGHT, price=None, boot=boot)
+            _cost_intervals(conn, name, MIDNIGHT, now, price="12" if name == "changed" else None, boot=boot)
     dashboard_cost_rollups.refresh(db, now)
     with storage.connect(db) as conn, storage.transaction(conn):
-        dashboard_cost.save_rate(
-            conn, PROJECT, "changed", dashboard_cost.ManualRate(effective_at=MIDNIGHT - 1200, hourly_rate=6), now,
-        )
+        _cost_intervals(conn, "changed", MIDNIGHT - 1800, MIDNIGHT - 1200, price="6", boot=boot)
         assert [tuple(row) for row in conn.execute(
             "SELECT day,instance_id,due_at FROM dashboard_cost_dirty_days"
-        )] == [(MIDNIGHT - 86400, "changed", 0)]
+        )] == [(MIDNIGHT - 86400, "changed", MIDNIGHT - 1500)]
 
     calculate = dashboard_cost_rollups._calculate
 
     def rate_changes_during_read(conn, job):
         row = calculate(conn, job)
         with storage.connect(db) as writer, storage.transaction(writer):
-            dashboard_cost.save_rate(
-                writer, PROJECT, "changed", dashboard_cost.ManualRate(effective_at=MIDNIGHT - 1200, hourly_rate=9), now,
-            )
+            _cost_intervals(writer, "changed", boot, MIDNIGHT - 1800, price="12", boot=boot)
         return row
 
     with monkeypatch.context() as patch:
@@ -136,6 +131,7 @@ def test_worker_records_holding_independently_of_monitoring_and_reprices_across_
 
     def collect(minute, levels, hints=False):
         clock[0] = MIDNIGHT + minute * 60
+        cloud.rows[0]["instance_price_per_hour"] = 6 if minute < 0 else 12
         cloud.points = [point(clock[0], str(i), value) for i, value in enumerate(levels)]
         if hints:
             cloud.points.append(point(clock[0], "", 30) | {"metric": "uhost_cpu_used"})
@@ -149,26 +145,23 @@ def test_worker_records_holding_independently_of_monitoring_and_reprices_across_
     collect(25, [])
     collect(26, [])
     with storage.connect(db) as conn:
-        dashboard_cost.save_rate(conn, PROJECT, "uhost-test",
-                                 dashboard_cost.ManualRate(effective_at=MIDNIGHT - 12 * 60, hourly_rate=6), clock[0])
-        dashboard_cost.save_rate(conn, PROJECT, "uhost-test",
-                                 dashboard_cost.ManualRate(effective_at=MIDNIGHT + 30, hourly_rate=12), clock[0])
         report = dashboard_cost.summary(conn, PROJECT, "7d", clock[0])
         assert report["gpu_hours"] == pytest.approx(38 / 15)
         assert report["weighted_gpu_hours"] == pytest.approx(15.5 * 1.5 / 60)
         assert report["unmonitored_gpu_hours"] == pytest.approx(2 / 15)
         assert report["low_gpu_hours"] == pytest.approx((20 * 4 + 16 * 2) / 60)
-        assert report["estimated_cost_cny"] == "6.3500"
-        assert report["low_load_cost_cny"] == "4.3500"
-        assert report["evaluable_compute_cost_cny"] == "5.9500"
-        assert report["low_load_cost_ratio"] == pytest.approx(4.35 / 6.35)
-        assert report["idle_cost_cny"] == "2.7500"
-        assert report["cost_per_weighted_gpu_hour_cny"] == "15.3548"
-        assert report["days"][-2]["estimated_cost_cny"] == "1.2000"
-        assert report["days"][-2]["low_load_cost_cny"] == "1.2000"
+        assert report["unpriced_instance_hours"] == pytest.approx(1 / 60)
+        assert report["estimated_cost_cny"] == "6.3000"
+        assert report["low_load_cost_cny"] == "4.3000"
+        assert report["evaluable_compute_cost_cny"] == "5.9000"
+        assert report["low_load_cost_ratio"] == pytest.approx(4.3 / 6.3)
+        assert report["idle_cost_cny"] == "2.7000"
+        assert report["cost_per_weighted_gpu_hour_cny"] == "15.2258"
+        assert report["days"][-2]["estimated_cost_cny"] == "1.1000"
+        assert report["days"][-2]["low_load_cost_cny"] == "1.1000"
         assert report["days"][-2]["low_load_cost_ratio"] == 1
-        assert report["days"][-1]["estimated_cost_cny"] == "5.1500"
-        assert report["days"][-1]["low_load_cost_cny"] == "3.1500"
+        assert report["days"][-1]["estimated_cost_cny"] == "5.2000"
+        assert report["days"][-1]["low_load_cost_cny"] == "3.2000"
         assert report["instances"][0]["low_load_cost_ratio"] == report["low_load_cost_ratio"]
         assert report["boot_waits"][0]["wait_seconds"] == 21 * 60
         assert report["boot_waits"][0]["complete_before_load"]
@@ -177,7 +170,7 @@ def test_worker_records_holding_independently_of_monitoring_and_reprices_across_
 
         today = dashboard_cost.summary(conn, PROJECT, "today", clock[0])
         assert today["idle_instance_hours"] == pytest.approx(8 / 60)
-        assert today["idle_cost_cny"] == "1.5500"
+        assert today["idle_cost_cny"] == "1.6000"
         dashboard_cost.restore_boundary(conn, clock[0])
     collect(27, [0, 0, 0, 0])
     cloud.partial = True
@@ -188,7 +181,7 @@ def test_worker_records_holding_independently_of_monitoring_and_reprices_across_
         assert dashboard_cost.summary(conn, PROJECT, "7d", clock[0])["gpu_hours"] == pytest.approx(38 / 15)
 
 
-def test_prices_prefer_observed_platform_rate_and_retain_unknown_intervals(tmp_path):
+def test_observed_platform_rates_distinguish_zero_from_unknown_intervals(tmp_path):
     db = tmp_path / "console.sqlite3"
     storage.initialize(db)
     row = instance(gpu=1) | {"charge_type": "Postpay", "gpu_mode": "with_gpu", "start_time": MIDNIGHT}
@@ -197,13 +190,10 @@ def test_prices_prefer_observed_platform_rate_and_retain_unknown_intervals(tmp_p
             at = MIDNIGHT + minute * 60
             dashboard_cost.observe(conn, PROJECT, [row | {"instance_price_per_hour": price}],
                                    {"uhost-test": {at: {"0": 0}}}, {}, at, 60)
-        dashboard_cost.save_rate(conn, PROJECT, "uhost-test",
-                                 dashboard_cost.ManualRate(effective_at=MIDNIGHT + 150, hourly_rate="12"), at)
     with storage.connect(db) as conn:
         report = dashboard_cost.summary(conn, PROJECT, "today", at)
-        assert report["estimated_cost_cny"] == "0.3000"
-        assert report["unpriced_instance_hours"] == pytest.approx(2 / 60)
-        assert report["manual_priced_instance_hours"] == pytest.approx(1 / 60)
+        assert report["estimated_cost_cny"] == "0.1000"
+        assert report["unpriced_instance_hours"] == pytest.approx(3 / 60)
         assert report["platform_priced_instance_hours"] == pytest.approx(2 / 60)
         assert report["cost_per_weighted_gpu_hour_cny"] is None
         assert report["idle_cost_cny"] == "0.0000"
@@ -211,6 +201,7 @@ def test_prices_prefer_observed_platform_rate_and_retain_unknown_intervals(tmp_p
         assert report["low_load_cost_ratio"] == 0
 
         free = dashboard_cost.summary(conn, PROJECT, "today", MIDNIGHT + 180)
+        assert free["estimated_cost_cny"] == "0.0000"
         assert free["low_load_cost_cny"] == "0.0000"
         assert free["low_load_cost_ratio"] is None
 
@@ -338,13 +329,8 @@ def test_cost_and_rental_web_mcp_match_and_require_project_scope(tmp_path, monke
         params = {"project_id": PROJECT}
         assert client.get("/api/dashboard/costs", params=params).status_code == 401
         client.cookies.set(COOKIE, "browser")
-        rate_path = "/api/dashboard/costs/rates/uhost-test"
-        rate = {"effective_at": now, "hourly_rate": "4.80"}
-        assert client.put(rate_path, params=params, json=rate).status_code == 403
-        assert client.put(rate_path, params={"project_id": "unrelated"}, json=rate, headers=headers).status_code == 404
-        assert client.put(rate_path, params=params, json=rate, headers=headers).status_code == 410
+        assert client.get("/api/dashboard/costs", params={"project_id": "unrelated"}).status_code == 404
         web = client.get("/api/dashboard/costs", params=params).json()
-        assert web["instances"][0]["manual_rates"] == []
         assert web["billing"]["coverage"]["status"] == "pending"
         assert web["estimated_cost_cny"] is None
         assert web["low_load_cost_cny"] is None
@@ -398,10 +384,8 @@ def test_existing_run_history_is_imported_once_and_kept_after_reboot(tmp_path, m
         assert active["idle_instance_hours"] == pytest.approx(23 / 60)
         report = dashboard_cost.summary(conn, PROJECT, "today", now, "stopped")
         assert report["recovered_gpu_hours"] == pytest.approx(20 / 60)
-        assert report["instances"][0]["manual_rates"] == []
-        dashboard_cost.save_rate(conn, PROJECT, "stopped",
-                                 dashboard_cost.ManualRate(effective_at=boot, hourly_rate="6"), now)
-        assert dashboard_cost.summary(conn, PROJECT, "today", now, "stopped")["estimated_cost_cny"] == "2.0000"
+        assert report["estimated_cost_cny"] is None
+        assert report["unpriced_instance_hours"] == pytest.approx(20 / 60)
 
     cloud.rows[0] = running | {"start_time": now}
     now += 60
@@ -417,9 +401,9 @@ def test_existing_run_history_is_imported_once_and_kept_after_reboot(tmp_path, m
         assert active["estimated_cost_cny"] == "0.2000"
         project = dashboard_cost.summary(conn, PROJECT, "today", now)
         assert project["recovered_gpu_hours"] == pytest.approx((28 * 2 + 20) / 60)
-        assert project["estimated_cost_cny"] == "2.2000"
-        assert project["low_load_cost_cny"] == "2.0000"
-        assert project["low_load_cost_ratio"] == pytest.approx(2 / 2.2)
+        assert project["estimated_cost_cny"] == "0.2000"
+        assert project["low_load_cost_cny"] == "0.0000"
+        assert project["low_load_cost_ratio"] == 0
 
 
 def test_cardless_collection_prefers_verified_account_price_then_official_rate(tmp_path, monkeypatch):

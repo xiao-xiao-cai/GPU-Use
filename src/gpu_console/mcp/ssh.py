@@ -10,11 +10,11 @@ from gpu_console.application.ssh_access import connection_info
 from gpu_console.application.ssh_rpc import ssh_request
 from gpu_console.config import Config
 from gpu_console.mcp.auth import require_principal
+from gpu_console.mcp.common import RequestId
 from gpu_console.mcp.server import ConsoleMCPServer
 
 Id = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]
 SessionId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{32}$")]
-RequestId = Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_.:-]+$")]
 ShellCommand = Annotated[str, Field(min_length=1, max_length=2048, pattern=r"^[^\x00]+$")]
 TerminalLine = Annotated[str, Field(min_length=1, max_length=2048)]
 TerminalKey = Literal["Enter", "C-c", "C-d", "Escape", "Up", "Down", "Left", "Right", "Tab"]

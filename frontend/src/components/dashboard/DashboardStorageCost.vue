@@ -15,7 +15,13 @@ const resourceLabels: Record<string, string> = {
   udisk_system_disk: '系统盘', compsharecvolumn: '容器系统盘', ufs: '文件存储', ufile: '对象存储',
 }
 const open = ref(Boolean(props.initiallyOpen))
-watch(() => props.initiallyOpen, value => { if (value) open.value = true })
+const summary = ref<HTMLElement>()
+watch([() => props.initiallyOpen, summary], ([requested, heading]) => {
+  if (!requested || !heading) return
+  open.value = true
+  heading.focus({ preventScroll: true })
+  heading.scrollIntoView({ block: 'nearest' })
+}, { immediate: true, flush: 'post' })
 const path = computed(() => open.value ? '/dashboard/costs/storage' + query({
   project_id: props.projectId, instance_id: props.instanceId, range: props.range, basis: props.basis,
 }) : null)
@@ -28,7 +34,7 @@ function toggled(event: Event) {
 
 <template>
   <details class="panel storage-cost" :open="open" @toggle="toggled">
-    <summary>存储账单明细</summary>
+    <summary ref="summary">存储账单明细</summary>
     <p v-if="fault" role="alert">{{ fault }} <ElButton link @click="refresh">重试</ElButton></p>
     <p v-else-if="!data" class="muted">正在读取存储费用…</p>
     <p v-else-if="!data.data.length" class="muted">

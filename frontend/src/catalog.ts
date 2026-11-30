@@ -1,5 +1,5 @@
 import { computed, inject, type InjectionKey, type Ref } from 'vue'
-import type { ChargeType, Disk, Snapshot, Zone } from './api/client'
+import type { ChargeType, Snapshot, Zone } from './api/client'
 
 export interface CatalogSpec {
   gpu: number
@@ -76,15 +76,6 @@ export function comboKey(spec: CatalogSpec) {
 
 export function specLabel(spec: CatalogSpec) {
   return `${spec.gpu} 卡 · ${spec.cpu} vCPU · ${spec.memory_gb} GB`
-}
-
-export function diskBounds(groups: CatalogRow[][], disk: Disk) {
-  const matches = groups.map(rows => rows.flatMap(row => (row.disks ?? [])
-    .filter(item => item.purpose === disk.purpose && item.type === disk.type)))
-  if (!matches.length || matches.some(items => !items.length)) return undefined
-  const min = Math.max(...matches.flat().map(item => item.min_size_gb ?? 1))
-  const max = Math.min(...matches.flat().map(item => item.max_size_gb ?? 1_000_000))
-  return min <= max ? { min, max } : undefined
 }
 
 export const imageLabels = { system: '系统镜像', app: '应用镜像', custom: '自制镜像', shared: '共享镜像' }

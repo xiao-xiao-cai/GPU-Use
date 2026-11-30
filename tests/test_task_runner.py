@@ -5,6 +5,7 @@ import pytest
 
 from gpu_console import storage
 from gpu_console.adapters.compshare import CloudError
+from gpu_console.application.task_config import COMPUTE_FIELDS
 from gpu_console.application.tasks import TaskStore, initialize, mark_restored
 from gpu_console.storage import cardless
 from gpu_console.worker.tasks import TaskRunner
@@ -23,7 +24,10 @@ SPEC = {
 def acquire(**config):
     return {
         "name": "实验", "kind": "acquire", "project_id": "p1", "schedule": {"type": "once", "at": NOW},
-        "config": SPEC | {"zones": ZONES, "max_price": "5", **config}, "window_seconds": 20,
+        "config": {key: SPEC[key] for key in (*COMPUTE_FIELDS, "image_id")} | {
+            "zones": ZONES, "zone_storage": [zone | {"disks": [DATA]} for zone in ZONES], "max_price": "5", **config,
+        },
+        "window_seconds": 20,
         "channels": ["site", "feishu"],
     }
 
@@ -167,29 +171,14 @@ def test_reuses_running_match_in_second_zone_without_overwriting_shutdown(runtim
     assert not cloud.writes
 
 
-@pytest.mark.parametrize(("requested", "actual"), [
-    ("Amd/Auto", "Amd/Epyc2"), ("Intel/Auto", "Intel/Cascadelake"), ("Auto", None),
-])
-def test_cpu_auto_selector_reuses_a_matching_instance(runtime, requested, actual):
+@pytest.mark.parametrize("actual", ["Amd/Epyc2", "Intel/Cascadelake", None])
+def test_automatic_cpu_selection_reuses_a_matching_instance(runtime, actual):
     _, cloud, _, _ = runtime
     cloud.instances_by_region = [instance(cpu_platform=actual)]
-    run = before_deadline(runtime, cpu_platform=requested)
+    run = before_deadline(runtime)
     assert run["state"] == "succeeded"
     assert run["result"]["disposition"] == "reused"
     assert not cloud.writes
-
-
-def test_cpu_vendor_selector_excludes_other_vendor_and_blocks_uncertain_match(runtime):
-    db, cloud, clock, runner = runtime
-    cloud.instances_by_region = [instance(cpu_platform="Auto")]
-    run = before_deadline(runtime, cpu_platform="Intel/Auto")
-    assert run["state"] == "waiting"
-    assert not cloud.writes
-    cloud.instances_by_region = [instance(cpu_platform="Amd/Epyc2")]
-    clock.advance()
-    runner.tick()
-    assert db.get_run(run["id"])["state"] == "reconciling"
-    assert cloud.writes[0][0] == "create"
 
 
 def test_incomplete_all_zone_scan_prevents_purchase(runtime):
@@ -203,7 +192,7 @@ def test_incomplete_all_zone_scan_prevents_purchase(runtime):
 
 def test_unknown_matching_spec_never_causes_purchase(runtime):
     _, cloud, _, _ = runtime
-    cloud.instances_by_region = [instance(cpu_platform=None)]
+    cloud.instances_by_region = [instance(image_id=None)]
     run = before_deadline(runtime)
     assert run["state"] == "waiting"
     assert not cloud.writes
@@ -659,11 +648,14 @@ def test_double_matches_require_review_and_hold_other_run(runtime):
 
 
 def test_restore_gate_has_no_writes_but_stock_runs(runtime):
+    from capacity_fixtures import record_capacity
+
     db, cloud, clock, runner = runtime
     with storage.connect(db.path) as conn:
         storage.set_settings(conn, {"restore_gate": True})
+        record_capacity(conn, "p1", ("region1", "zone1", SPEC["gpu_model"], "uhost"), {(1, 16, 64): True}, clock.now)
     task_id = enqueue(db)
-    body = acquire() | {"kind": "stock"}
+    body = acquire() | {"kind": "stock", "config": {key: SPEC[key] for key in COMPUTE_FIELDS} | {"zones": ZONES}}
     stock = db.create_task(body)
     runner.tick()
     assert db.list_runs(task_id=task_id)[0]["state"] == "waiting"

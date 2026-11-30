@@ -138,11 +138,7 @@ function validate() {
   return ''
 }
 
-function resolvedDisks(): Disk[] {
-  return boot.value ? [boot.value, ...selection.value.disks].map(disk => ({ ...disk })) : []
-}
-
-defineExpose({ ready, systemBacking, validate, resolvedDisks })
+defineExpose({ ready, systemBacking, validate })
 </script>
 
 <template>
@@ -154,7 +150,7 @@ defineExpose({ ready, systemBacking, validate, resolvedDisks })
       <ElButton size="small" :disabled="disabled" @click="reload++">重新读取</ElButton>
     </ElAlert>
     <template v-if="boot">
-      <p><strong>系统盘</strong> {{ systemBacking === 'local' ? '本地盘' : boot.type }} · {{ boot.size_gb }} GB <span class="muted">平台配置</span></p>
+      <p><strong>系统盘</strong> {{ systemBacking === 'local' ? '本地盘' : boot.type }} · {{ boot.size_gb }} GB</p>
       <div v-for="(disk, index) in selection.disks" :key="index" class="form-grid storage-disk">
         <ElFormItem label="数据盘类型">
           <ElSelect :model-value="disk.type" :disabled="disabled || !dataDisks.length"

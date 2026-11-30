@@ -193,18 +193,14 @@ def test_zero_rate_and_quote_history_are_distinct_from_missing_data(console):
         assert report["unpriced_storage_hours"] == pytest.approx(300 / 3600)
 
 
-def test_legacy_database_preserves_compute_and_combines_unrounded_costs(tmp_path):
-    db = tmp_path / "legacy.sqlite3"
+def test_compute_and_storage_costs_are_combined_before_rounding(tmp_path):
+    db = tmp_path / "cost.sqlite3"
     storage.initialize(db)
     at = NOW + 300
     with storage.connect(db) as conn:
-        conn.execute("DROP TABLE storage_cost_samples")
-        conn.execute("DROP TABLE storage_cost_daily")
         _cost_intervals(conn, INSTANCE["id"], NOW - 60, NOW, price="0.0024")
         quote(conn, DISK, "0.00048", NOW)
         snapshot(conn, "storage", PROJECT, [DISK], NOW)
-    storage.initialize(db)
-    with storage.connect(db) as conn:
         before = dashboard_cost.summary(conn, PROJECT, "today", NOW)
         assert before["estimated_cost_cny"] == "0.0000"
         assert before["storage_cost_status"] == "unobserved"

@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { ArrowRight } from '@element-plus/icons-vue'
 import type { InventoryGroup } from '../api/inventoryOverview'
-import { inventoryPriceSources, inventoryRangeLabel } from './inventoryPriceFormat'
+import { inventoryRangeLabel } from './inventoryPriceFormat'
 import { useLocationNames, type CatalogSpec } from '../catalog'
-import { timeLabel } from '../display'
+import { poolName } from '../display'
 import StockRemaining from './StockRemaining.vue'
 
 defineProps<{
@@ -24,25 +24,20 @@ const { zoneName } = useLocationNames()
         <div class="entry-model">
           <strong>{{ row.gpu_model }}</strong>
           <span>{{ zoneName(row, row.zone_name) }}</span>
-          <small v-if="row.graphics_memory_gb !== null" class="muted">{{ row.graphics_memory_gb }} GB / 卡</small>
         </div>
         <div class="entry-pools metric-container">
           <div v-for="entry in row.pools" :key="entry.pool" class="entry-pool metric-grid metric-grid--three">
             <div>
-              <small class="muted">{{ entry.pool === 'spot' ? '抢占池' : '普通池' }}</small>
+              <small class="muted">{{ poolName(entry.pool) }}</small>
               <StockRemaining :count="entry.state === 'known' ? entry.remaining_cards : null"
-                :reference="entry.reference" :fallback="stockLabel(entry)" />
-              <small v-if="entry.provider_updated_at" class="muted">{{ timeLabel(entry.provider_updated_at) }} 更新</small>
+                :fallback="stockLabel(entry)" hide-reference-note />
             </div>
             <div>
               <strong>{{ entry.specs.length ? entry.specs.length + ' 种规格' : '暂无目录规格' }}</strong>
-              <small v-if="entry.card_counts.length" class="muted">{{ entry.card_counts.join(' / ') }} 卡</small>
             </div>
-            <div>
+            <div v-if="projectId && entry.specs.length">
               <strong>{{ inventoryRangeLabel(entry.hourly_range, projectId) }}</strong>
-              <small v-if="entry.hourly_range.source" class="muted">
-                {{ inventoryPriceSources[entry.hourly_range.source] }}<template v-if="entry.hourly_range.stale"> · 含上次报价</template>
-              </small>
+              <small v-if="entry.hourly_range.stale" class="muted">含上次报价</small>
             </div>
           </div>
         </div>

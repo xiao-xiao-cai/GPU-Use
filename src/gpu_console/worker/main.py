@@ -91,9 +91,8 @@ def run_worker(config: Config) -> None:
         channels = Channels(config.secrets_dir, console_origin=_console_origin(config))
         with storage.connect(config.db) as conn:
             storage.record_status(conn, "cloud", cloud is not None, None if cloud else "优云智算凭据未配置")
-            for channel in ("feishu", "email"):
-                configured = channels.configured(channel, legacy_only=True)
-                storage.record_status(conn, f"channel_{channel}", configured, "configured" if configured else None)
+            configured = channels.configured("email")
+            storage.record_status(conn, "channel_email", configured, "configured" if configured else None)
 
         store = TaskStore(config.db, feishu_configured=lambda _conn: channels.configured("feishu"))
         runner = TaskRunner(store, cloud, read_only=config.read_only, release_charge_types=config.mcp_release_charge_types)

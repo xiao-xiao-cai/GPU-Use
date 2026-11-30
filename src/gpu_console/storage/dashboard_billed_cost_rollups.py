@@ -32,7 +32,7 @@ def initialize(conn: Connection) -> None:
               AND day<NEW.end+{dashboard_cost.SUSTAINED_SECONDS};
         END;
     """)
-    # Database triggers keep the cache safe when an older release replaces an entire billing cycle.
+    # Publishing a billing cycle replaces its rows, so both inserts and deletes invalidate affected days.
     for event, row in (("INSERT", "NEW"), ("DELETE", "OLD")):
         conn.executescript(f"""
             CREATE TRIGGER IF NOT EXISTS dashboard_billed_cost_dirty_on_order_{event.lower()}

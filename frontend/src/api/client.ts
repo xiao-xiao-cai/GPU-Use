@@ -266,20 +266,23 @@ export interface Schedule {
   interval_seconds?: number
 }
 
-export interface Spec extends Zone {
+export interface ComputeSpec extends Zone {
   gpu_model: string
   gpu: number
   cpu: number
   memory_gb: number
-  cpu_platform?: string
   image_id: string
-  disks: Disk[]
-  shared_storage?: SharedStorage
   charge_type: ChargeType
   quantity?: number
 }
 
-export interface TaskConfig extends Partial<Omit<Spec, 'region' | 'zone'>>, Partial<Zone> {
+export interface Spec extends ComputeSpec {
+  cpu_platform?: string
+  disks: Disk[]
+  shared_storage?: SharedStorage
+}
+
+export interface TaskConfig extends Partial<ComputeSpec> {
   zones?: Zone[]
   zone_storage?: ZoneStorage[]
   max_price?: string | number | null
@@ -391,7 +394,7 @@ export interface Run {
     }
   }
   updated_at: number
-  business?: NotificationBusiness
+  business?: RunBusiness
   shutdown_reviewable?: boolean
   shutdown_followup_id?: string
 }
@@ -552,7 +555,7 @@ export interface SystemStatus {
 }
 
 export interface FeishuWebhookSettings {
-  mode?: 'webhook'
+  mode: 'webhook'
   signing_configured: boolean
   keyword: string
 }
@@ -653,6 +656,13 @@ export interface NotificationBusiness {
   destination?: NotificationDestination | null
 }
 
+interface RunBusiness extends NotificationBusiness {
+  status: 'in_progress' | 'needs_attention' | 'completed' | 'history' | 'resolved' | 'failed' | 'unknown'
+  attention: boolean
+  detail: string | null
+  observed_at: number
+}
+
 export interface NotificationPage {
   items: Notification[]
   next_cursor: number | null
@@ -661,7 +671,8 @@ export interface NotificationPage {
 export type NotificationDestination =
   | { page: 'tasks'; project_id: string; run_id?: string; task_id?: string }
   | { page: 'instances'; project_id: string; instance_id: string }
-  | { page: 'inventory'; project_id: string; watch_id?: string; spec?: Spec }
+  | { page: 'inventory'; project_id: string; watch_id: string; catalog_spec_id?: never }
+  | { page: 'inventory'; project_id: string; catalog_spec_id: string; watch_id?: never }
   | { page: 'settings'; project_id?: string | null }
 
 export function notificationHref(destination: NotificationDestination) {
@@ -671,8 +682,8 @@ export function notificationHref(destination: NotificationDestination) {
     case 'instances':
       return '#instances' + query({ project: destination.project_id, instance: destination.instance_id })
     case 'inventory':
-      return '#inventory' + query({ project: destination.project_id, watch: destination.watch_id,
-        spec: destination.spec ? JSON.stringify(destination.spec) : undefined })
+      return '#inventory' + query({ project: destination.project_id, tab: 'watch', watch: destination.watch_id,
+        catalog_spec_id: destination.catalog_spec_id })
     case 'settings':
       return '#settings?tab=status'
   }

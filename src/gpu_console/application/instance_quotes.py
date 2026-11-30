@@ -4,8 +4,8 @@ import json
 from sqlite3 import Connection, Row
 from uuid import uuid4
 
-from gpu_console.application.purchase_options import normalize_purchase_spec
-from gpu_console.application.task_config import SPEC_FIELDS, text
+from gpu_console.application.purchase_options import normalize_purchase_spec, purchase_specs
+from gpu_console.application.task_config import text
 
 QUOTE_SECONDS = 300
 
@@ -25,7 +25,6 @@ def initialize(conn: Connection) -> None:
 def create(conn: Connection, project_id: str, spec: dict, now: int) -> dict:
     project_id = text(project_id, "项目 ID", 100)
     config = normalize_purchase_spec(conn, project_id, spec, paid=False)
-    del config["max_price"]
     quote_id = uuid4().hex
     conn.execute(
         "INSERT INTO instance_quotes(id,project_id,config,state,created_at) VALUES (?,?,?,'queued',?)",
@@ -49,10 +48,7 @@ def view(row: Row, now: int) -> dict:
         state, reason = "expired", "询价已超时，请重新获取报价"
     elif state == "ready" and now >= row["expires_at"]:
         state, reason = "expired", "报价已过期，请重新获取报价"
-    config = json.loads(row["config"])
-    location = config["zones"][0]
-    spec = {key: config[key] for key in (*SPEC_FIELDS, "quantity", "disks") if key in config}
-    spec.update({key: location[key] for key in ("region", "zone", "shared_storage") if key in location})
+    spec = purchase_specs(json.loads(row["config"]))[0]
     return {key: row[key] for key in ("id", "project_id", "price", "quoted_at", "expires_at", "run_id")} | {
         "state": state, "reason": reason, "spec": spec,
     }
@@ -60,6 +56,6 @@ def view(row: Row, now: int) -> dict:
 
 def invalidate_unconsumed(conn: Connection) -> None:
     conn.execute(
-        """UPDATE instance_quotes SET state='expired',reason='恢复旧备份后请重新询价'
+        """UPDATE instance_quotes SET state='expired',reason='请重新获取报价'
            WHERE run_id IS NULL AND state IN ('queued','ready')""",
     )

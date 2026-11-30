@@ -13,7 +13,10 @@ CHARGES = {"Postpay", "Spot", "Day", "Month"}
 NOTIFICATION_CHANNELS = {"site", "feishu", "email"}
 TASK_EVENTS = ("acquisition_succeeded", "acquisition_expired", "shutdown_result", "task_result", "idle")
 INSTANCE_FIELDS = ("region", "zone", "instance_id")
-SPEC_FIELDS = ("gpu_model", "gpu", "cpu", "memory_gb", "cpu_platform", "image_id", "charge_type")
+COMPUTE_FIELDS = ("gpu_model", "gpu", "cpu", "memory_gb", "charge_type")
+STOCK_FIELDS = (*COMPUTE_FIELDS, "zones")
+PURCHASE_FIELDS = (*STOCK_FIELDS, "image_id", "quantity", "zone_storage")
+SPEC_FIELDS = (*COMPUTE_FIELDS, "cpu_platform", "image_id")
 SHUTDOWN_LEAD = 3600
 SHUTDOWN_MINIMUM = 300
 BootMode = Literal["with_gpu", "without_gpu"]
@@ -53,7 +56,31 @@ def price_limit(value: object) -> str:
     return format(amount.normalize(), "f")
 
 
-def validate_spec(config: dict, purchasing: bool, *, resolve_system_disk: bool = False, pool_only: bool = False) -> dict:
+def reject_extra_fields(values: dict, allowed: tuple[str, ...]) -> None:
+    if extra := values.keys() - set(allowed):
+        raise ValueError("不支持的配置字段：" + "、".join(sorted(extra)))
+
+
+def validate_disks(disks: object, *, data_only: bool) -> list[dict]:
+    if not isinstance(disks, list) or len(disks) > (9 if data_only else 10):
+        raise ValueError("磁盘配置无效")
+    result = []
+    for item in disks:
+        if not isinstance(item, dict):
+            raise ValueError("磁盘必须包含用途、类型和容量")
+        reject_extra_fields(item, ("purpose", "type", "size_gb"))
+        purpose = item.get("purpose")
+        if purpose not in ("data", "system") or data_only and purpose != "data":
+            raise ValueError("仅可选择数据盘，系统盘由平台配置" if data_only else "磁盘用途须为系统盘或数据盘")
+        result.append({
+            "purpose": purpose,
+            "type": text(item.get("type"), "磁盘类型"),
+            "size_gb": integer(item.get("size_gb"), "磁盘容量", 1, 1_000_000),
+        })
+    return sorted(result, key=lambda disk: (disk["purpose"] != "system", disk["type"], disk["size_gb"]))
+
+
+def validate_spec(config: dict, *, pool_only: bool = False) -> dict:
     zones = config.get("zones")
     if not isinstance(zones, list) or not 1 <= len(zones) <= 50:
         raise ValueError("选择 1 至 50 个可用区")
@@ -62,30 +89,15 @@ def validate_spec(config: dict, purchasing: bool, *, resolve_system_disk: bool =
     for item in zones:
         if not isinstance(item, dict):
             raise ValueError("可用区必须包含地域和区标识")
+        reject_extra_fields(item, ("region", "zone"))
         region, zone = text(item.get("region"), "地域"), text(item.get("zone"), "可用区")
         if (region, zone) in seen:
             raise ValueError("可用区重复")
         seen.add((region, zone))
         locations.append({"region": region, "zone": zone})
 
-    disks = config.get("disks", [])
-    if not isinstance(disks, list) or len(disks) > 10:
-        raise ValueError("磁盘配置无效")
-    normalized_disks = []
-    for item in disks:
-        if not isinstance(item, dict):
-            raise ValueError("磁盘必须包含用途、类型和容量")
-        purpose = text(item.get("purpose"), "磁盘用途").lower()
-        if purpose not in {"system", "data"}:
-            raise ValueError("磁盘用途须为系统盘或数据盘")
-        normalized_disks.append({
-            "purpose": purpose,
-            "type": text(item.get("type"), "磁盘类型"),
-            "size_gb": integer(item.get("size_gb"), "磁盘容量", 1, 1_000_000),
-        })
-
     charge_type = text(config.get("charge_type"), "计费方式")
-    if charge_type not in CHARGES:
+    if charge_type not in ({"Postpay", "Spot"} if pool_only else CHARGES):
         raise ValueError("请选择支持的计费方式")
     spec = {
         "zones": locations,
@@ -96,35 +108,27 @@ def validate_spec(config: dict, purchasing: bool, *, resolve_system_disk: bool =
         "charge_type": charge_type,
     }
     if pool_only:
-        return spec | {"stock_pool": True}
-    auto_cpu = config.get("cpu_auto") is True or config.get("cpu_platform") is None
-    spec.update(
-        cpu_platform="Auto" if auto_cpu else text(config["cpu_platform"], "CPU 平台"),
-        image_id=text(config.get("image_id"), "镜像 ID"),
-        disks=sorted(normalized_disks, key=lambda disk: (disk["purpose"], disk["type"], disk["size_gb"])),
-    )
-    if auto_cpu:
-        spec["cpu_auto"] = True
-    if charge_type in {"Day", "Month"} and (purchasing or config.get("quantity") is not None):
+        return spec
+    spec["image_id"] = text(config.get("image_id"), "镜像 ID")
+    if charge_type in {"Day", "Month"}:
         spec["quantity"] = integer(config.get("quantity"), "购买时长", 1, 3650)
-    if purchasing:
-        systems = sum(disk["purpose"] == "system" for disk in spec["disks"])
-        if systems > 1 or systems == 0 and not resolve_system_disk:
-            raise ValueError("新建模板需要且仅可配置一个系统盘")
-        spec["max_price"] = price_limit(config.get("max_price"))
-        spec["skip_if_match"] = optional_bool(config, "skip_if_match", True)
-        spec["purchase_limit"] = integer(config.get("purchase_limit", 1), "总购买次数", 1, 1000)
     return spec
 
 
 def validate_config(kind: str, source: object, *, immediate: bool = False) -> dict:
     if not isinstance(source, dict):
         raise ValueError("任务配置无效")
-    if kind in {"stock", "acquire"}:
-        pool_only = kind == "stock" and (source.get("stock_pool") is True or source.get("cpu_platform") is None)
-        config = validate_spec(source, kind == "acquire", resolve_system_disk=kind == "acquire", pool_only=pool_only)
-        if kind == "acquire":
-            config.update({key: source[key] for key in ("zone_storage", "shared_storage") if key in source})
+    if kind == "stock":
+        reject_extra_fields(source, (*STOCK_FIELDS, "email"))
+        config = validate_spec(source, pool_only=True)
+    elif kind == "acquire":
+        reject_extra_fields(source, (*PURCHASE_FIELDS, "max_price", "skip_if_match", "purchase_limit", "shutdown_at", "email"))
+        config = validate_spec(source) | {
+            "zone_storage": source.get("zone_storage"),
+            "max_price": price_limit(source.get("max_price")),
+            "skip_if_match": optional_bool(source, "skip_if_match", True),
+            "purchase_limit": integer(source.get("purchase_limit", 1), "总购买次数", 1, 1000),
+        }
     elif kind == "inspection" and not source.get("instance_id"):
         config = {}
     else:
@@ -171,12 +175,16 @@ def validate_config(kind: str, source: object, *, immediate: bool = False) -> di
             raise ValueError("缺少实例原名称，请刷新实例详情")
         config.update(name=name, expected_name=expected)
     if source.get("email") is not None:
-        address = text(source["email"], "收件地址", 254)
-        local, sep, domain = address.partition("@")
-        if not local or not sep or "." not in domain or "@" in domain or any(char.isspace() for char in address):
-            raise ValueError("收件地址无效")
-        config["email"] = address
+        config["email"] = email_address(source["email"])
     return config
+
+
+def email_address(value: object) -> str:
+    address = text(value, "收件地址", 254)
+    local, sep, domain = address.partition("@")
+    if not local or not sep or "." not in domain or "@" in domain or any(char.isspace() for char in address):
+        raise ValueError("收件地址无效")
+    return address
 
 
 def channel_list(source: object, config: dict) -> list[str]:
@@ -296,13 +304,14 @@ def match_spec(instance: dict, spec: dict) -> bool | None:
     """Unknown fields matter only when no known field rules out a match."""
     unknown = False
     for name in SPEC_FIELDS:
-        actual, desired = instance.get(name), spec[name]
+        actual = instance.get(name)
         if name == "cpu_platform":
-            match = cpu_platform_matches(actual, desired)
+            match = cpu_platform_matches(actual, spec.get(name, "Auto"))
             if match is False:
                 return False
             unknown = unknown or match is None
             continue
+        desired = spec[name]
         if actual is None or actual == "" or (name == "gpu" and actual == 0 and instance.get("gpu_model")):
             unknown = True
         elif (actual.casefold() if isinstance(actual, str) else actual) != (

@@ -51,6 +51,7 @@ small.muted { display: block; font-size: .76rem; }
 .login-panel .el-input__wrapper, .login-panel .el-button { min-height: 44px; }
 .login-submit { width: 100%; }
 .initialization { display: grid; justify-items: start; gap: 12px; line-height: 1.55; }
+.initialization code { padding: .5rem; border-radius: .3rem; background: #f1f6f5; }
 .brand-mark {
   display: grid;
   grid-template-columns: repeat(3, .34rem);
@@ -90,7 +91,7 @@ small.muted { display: block; font-size: .76rem; }
   border-bottom: 1px solid var(--line);
 }
 .project-picker { display: flex; align-items: center; gap: 8px; color: var(--muted); min-width: 0; }
-.project-picker > span { flex-shrink: 0; }
+.project-picker > label { flex-shrink: 0; }
 .project-picker .el-select { width: min(240px, 45vw); }
 .timezone { margin-inline-start: auto; color: var(--muted); font-size: 13px; white-space: nowrap; }
 .mobile-menu.el-button { display: none; }
@@ -110,7 +111,25 @@ small.muted { display: block; font-size: .76rem; }
   align-items: center;
   gap: .8rem;
 }
-.page-heading { padding-bottom: .23rem; }
+.page-heading { align-items: start; flex-wrap: wrap; padding-bottom: .23rem; }
+.page-actions, .section-actions, .data-toolbar, .data-toolbar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.page-actions, .data-toolbar-actions { margin-inline-start: auto; }
+.page-actions > .el-button + .el-button,
+.section-actions > .el-button + .el-button,
+.data-toolbar-actions > .el-button + .el-button { margin: 0; }
+.data-toolbar { justify-content: space-between; }
+.status-line { color: var(--muted); font-size: .875rem; }
+.status-line time { font-family: var(--mono); }
+.status-line[data-stale="true"] { color: var(--warning); }
+.disclosure { padding-block: .7rem; border-top: 1px solid var(--line); }
+.disclosure > summary { font-weight: 600; }
+.disclosure[open] > summary { margin-bottom: .7rem; }
 .panel {
   padding: clamp(.75rem, 2.2vw, 1.4rem);
   border: 1px solid var(--line);
@@ -161,6 +180,8 @@ legend { padding-inline: .35rem; color: var(--muted); }
 
 @media (max-width: 510px) {
   .section-heading { align-items: flex-start; flex-wrap: wrap; }
+  .page-actions, .data-toolbar-actions { margin-inline-start: 0; }
+  .page-actions > .el-button { min-height: 44px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

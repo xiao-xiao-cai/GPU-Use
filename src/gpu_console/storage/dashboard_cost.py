@@ -1,7 +1,6 @@
 """Record GPU holding intervals and estimate the cost of observed usage."""
 
 import json
-from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
@@ -9,8 +8,6 @@ from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from itertools import groupby
 from sqlite3 import Connection, Row
-
-from pydantic import BaseModel, ConfigDict, Field
 
 from gpu_console import storage
 from gpu_console.application.idle_notices import MAX_SAMPLE_GAP, SAMPLE_FRESHNESS, complete_cards
@@ -26,13 +23,6 @@ GPU_UTIL = "cloudwatch_gpu_util"
 CPU_UTIL = "uhost_cpu_used"
 GPU_MEMORY = "cloudwatch_gpu_memory_usage"
 INSERT_INTERVAL = "INSERT INTO dashboard_cost_intervals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-
-
-class ManualRate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    effective_at: int = Field(gt=0, strict=True)
-    hourly_rate: Decimal = Field(ge=0, max_digits=12, decimal_places=6)
 
 
 def initialize(conn: Connection) -> None:
@@ -55,10 +45,6 @@ def initialize(conn: Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS dashboard_cardless_interval_end ON dashboard_cardless_intervals(end);
         CREATE TABLE IF NOT EXISTS dashboard_cost_history_imports (project_id TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS dashboard_cost_manual_rates (
-            project_id TEXT NOT NULL, instance_id TEXT NOT NULL, effective_at INTEGER NOT NULL,
-            hourly_rate TEXT NOT NULL, PRIMARY KEY(project_id,instance_id,effective_at)
-        );
     """)
 
 
@@ -284,25 +270,6 @@ def trim(conn: Connection, timestamp: int) -> None:
     conn.execute("DELETE FROM dashboard_cardless_intervals WHERE end<=?", (cutoff,))
 
 
-def save_rate(conn: Connection, project_id: str, instance_id: str, rate: ManualRate, now: int) -> dict:
-    if rate.effective_at > now:
-        raise ValueError("费率生效时间不能晚于现在")
-    instance = next((row for row in storage.snapshot(conn, "instances", project_id)["data"]
-                     if row["id"] == instance_id), None)
-    known = instance and instance.get("charge_type") in HOURLY
-    if not known and conn.execute(
-        """SELECT 1 FROM dashboard_cost_intervals WHERE project_id=? AND instance_id=?
-           AND charge_type IN ('Postpay','Spot') LIMIT 1""", (project_id, instance_id),
-    ).fetchone() is None:
-        raise KeyError("该项目下找不到按时计费的实例")
-    conn.execute(
-        """INSERT INTO dashboard_cost_manual_rates VALUES (?,?,?,?)
-           ON CONFLICT(project_id,instance_id,effective_at) DO UPDATE SET hourly_rate=excluded.hourly_rate""",
-        (project_id, instance_id, rate.effective_at, str(rate.hourly_rate)),
-    )
-    return rate.model_dump(mode="json")
-
-
 def money(value: Decimal) -> str:
     return format(value, ".4f")
 
@@ -320,7 +287,6 @@ class Totals:
     unpriced_seconds: int = 0
     unsupported_seconds: int = 0
     platform_seconds: int = 0
-    manual_seconds: int = 0
     priced_monitored_seconds: int = 0
     cost: Decimal = field(default_factory=Decimal)
     monitored_cost: Decimal = field(default_factory=Decimal)
@@ -333,8 +299,7 @@ class Totals:
             setattr(self, key, getattr(self, key) + getattr(other, key))
 
     def add(
-        self, interval: Row, seconds: int, low_cards: int, idle: bool, rate: Decimal | None, source: str | None,
-        recovered: bool,
+        self, interval: Row, seconds: int, low_cards: int, idle: bool, rate: Decimal | None, recovered: bool,
     ) -> None:
         self.gpu_seconds += interval["gpu"] * seconds
         if recovered:
@@ -348,10 +313,8 @@ class Totals:
             self.unsupported_seconds += seconds
         elif rate is None:
             self.unpriced_seconds += seconds
-        elif source == "platform":
-            self.platform_seconds += seconds
         else:
-            self.manual_seconds += seconds
+            self.platform_seconds += seconds
         if rate is None:
             self.unpriced_idle_seconds += seconds if idle else 0
             return
@@ -381,11 +344,11 @@ class Totals:
                 "estimated_cost_cny", "estimated_total_cost_cny", "storage_cost_cny", "low_load_cost_cny",
                 "evaluable_compute_cost_cny", "low_load_cost_ratio", "idle_cost_cny", "unpriced_idle_instance_hours",
                 "cost_per_weighted_gpu_hour_cny", "priced_weighted_gpu_hours", "unpriced_instance_hours",
-                "unsupported_instance_hours", "platform_priced_instance_hours", "manual_priced_instance_hours",
+                "unsupported_instance_hours", "platform_priced_instance_hours",
                 "unpriced_storage_hours",
             ))
         return usage | {
-            "estimated_cost_cny": money(self.cost) if self.platform_seconds or self.manual_seconds else None,
+            "estimated_cost_cny": money(self.cost) if self.platform_seconds else None,
             "low_load_cost_cny": money(self.low_load_cost) if self.priced_monitored_seconds else None,
             "evaluable_compute_cost_cny": money(self.monitored_cost) if self.priced_monitored_seconds else None,
             "low_load_cost_ratio": float(self.low_load_cost / self.cost)
@@ -400,7 +363,6 @@ class Totals:
             "unpriced_instance_hours": self.unpriced_seconds / 3600,
             "unsupported_instance_hours": self.unsupported_seconds / 3600,
             "platform_priced_instance_hours": self.platform_seconds / 3600,
-            "manual_priced_instance_hours": self.manual_seconds / 3600,
         }
 
 
@@ -486,31 +448,16 @@ def _merge_hint(left: bool | None, right: int | None) -> bool | None:
     return False if left is not None and right is not None else None
 
 
-def _price_segments(row: Row, start: int, end: int, rates: list[tuple[int, str]], times: list[int]):
+def _interval_rate(row: Row) -> Decimal | None:
     price = row["platform_rate"]
-    while start < end:
-        finish = end
-        rate, source = None, None
-        if row["charge_type"] in HOURLY:
-            if price is not None:
-                rate, source = Decimal(price), "platform"
-            else:
-                at = bisect_right(times, start)
-                if at < len(times):
-                    finish = min(finish, times[at])
-                if at:
-                    rate, source = Decimal(rates[at - 1][1]), "manual"
-        yield finish - start, rate, source
-        start = finish
+    return Decimal(price) if price is not None and row["charge_type"] in HOURLY else None
 
 
-def _segments(row: Row, start: int, end: int, rates: list[tuple[int, str]], times: list[int], estimate_costs: bool):
+def _segments(start: int, end: int) -> Iterator[tuple[str, int]]:
     while start < end:
         day = _local_date(start)
         finish = min(end, _midnight(day + timedelta(days=1)))
-        pieces = _price_segments(row, start, finish, rates, times) if estimate_costs else [(finish - start, None, None)]
-        for seconds, rate, rate_source in pieces:
-            yield day.isoformat(), seconds, rate, rate_source
+        yield day.isoformat(), finish - start
         start = finish
 
 
@@ -537,22 +484,10 @@ def summary(
                 report["instances"].append(Totals().view(False) | {
                     "instance_id": key, "name": instance.get("name") or report["billing"]["instance_names"].get(key) or key,
                     "gpu_model": instance.get("gpu_model"), "charge_type": instance.get("charge_type"),
-                    "current": False, "current_hourly_rate_cny": None, "current_rate_observed_at": None, "manual_rates": [],
+                    "current": False, "current_hourly_rate_cny": None, "current_rate_observed_at": None,
                 })
             dashboard_billed_cost.apply(conn, project_id, now, instance_id, report)
         return report
-
-
-def _rates(conn: Connection, project_id: str, instance_id: str | None) -> dict[str, list[tuple[int, str]]]:
-    scope = " AND instance_id=?" if instance_id is not None else ""
-    params = (project_id, instance_id) if instance_id is not None else (project_id,)
-    rates: dict[str, list[tuple[int, str]]] = defaultdict(list)
-    for key, at, price in conn.execute(
-        "SELECT instance_id,effective_at,hourly_rate FROM dashboard_cost_manual_rates WHERE project_id=?"
-        + scope + " ORDER BY effective_at", params,
-    ):
-        rates[key].append((at, price))
-    return rates
 
 
 def _interval_groups(conn: Connection, project_id: str, since: int, until: int, instance_id: str | None):
@@ -591,15 +526,12 @@ def _summary(
     since = _midnight(_first_day(period, now))
     progress = _progress(conn, project_id)
     first_at = progress["first_at"] if progress else None
-    rates = _rates(conn, project_id, instance_id) if estimate_costs else {}
     total = Totals()
     days = _day_totals(period, now)
     instances, per_instance, episodes, boots = {}, {}, [], []
     data_through = None
     for key, intervals in _interval_groups(conn, project_id, since, now, instance_id):
         item = Totals()
-        instance_rates = rates.get(key, [])
-        times = [at for at, _ in instance_rates]
         counts, idle = _load_counts(intervals)
         last = intervals[-1]
         data_through = max(data_through or 0, last["end"])
@@ -610,21 +542,20 @@ def _summary(
             boots.extend(identity | event for event in starts)
         for row, low, whole_idle in zip(intervals, counts, idle):
             recovered = first_at is not None and row["start"] < first_at
-            for day, seconds, price, source in _segments(
-                row, max(row["start"], since), row["end"], instance_rates, times, estimate_costs,
-            ):
+            price = _interval_rate(row) if estimate_costs else None
+            for day, seconds in _segments(max(row["start"], since), row["end"]):
                 for totals in (total, item, days[day]):
-                    totals.add(row, seconds, low, whole_idle, price, source, recovered)
+                    totals.add(row, seconds, low, whole_idle, price, recovered)
         per_instance[key] = item
         instances[key] = identity | {"gpu_model": last["gpu_model"], "charge_type": last["charge_type"]}
-    report = _format_summary(conn, project_id, period, now, instance_id, progress, rates, total, days, instances, per_instance,
+    report = _format_summary(conn, project_id, period, now, instance_id, progress, total, days, instances, per_instance,
                              estimate_costs=estimate_costs)
     return report | _detail_view(episodes, boots) | {"data_through": data_through, "aggregation_pending": False}
 
 
 def _storage_view(compute: Totals, estimate: storage_cost.Estimate, empty_known: bool) -> dict:
     amount = estimate.amount(empty_known)
-    compute_amount = compute.cost if compute.platform_seconds or compute.manual_seconds else None
+    compute_amount = compute.cost if compute.platform_seconds else None
     total = (compute_amount or Decimal(0)) + (amount or Decimal(0))
     return {
         "storage_cost_cny": money(amount) if amount is not None else None,
@@ -635,7 +566,7 @@ def _storage_view(compute: Totals, estimate: storage_cost.Estimate, empty_known:
 
 def _format_summary(
     conn: Connection, project_id: str, period: UsageRange, now: int, instance_id: str | None,
-    progress: Row | None, rates: dict[str, list[tuple[int, str]]], total: Totals,
+    progress: Row | None, total: Totals,
     days: dict[str, Totals], instances: dict[str, dict], per_instance: dict[str, Totals],
     *, estimate_costs: bool = True,
 ) -> dict:
@@ -665,8 +596,7 @@ def _format_summary(
         current_rate = (_platform_rate(latest.get("instance_price_per_hour"))
                         if estimate_costs and latest.get("charge_type") in HOURLY else None)
         item.update(current=key in current, current_hourly_rate_cny=current_rate,
-                    current_rate_observed_at=snapshot["success_at"] if current_rate is not None else None,
-                    manual_rates=[{"effective_at": at, "hourly_rate": price} for at, price in rates.get(key, ())])
+                    current_rate_observed_at=snapshot["success_at"] if current_rate is not None else None)
     daily = []
     for offset, (date, counts) in enumerate(days.items()):
         day = since + offset * 86400

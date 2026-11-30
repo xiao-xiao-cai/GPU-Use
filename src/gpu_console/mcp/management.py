@@ -3,17 +3,16 @@
 import json
 from hashlib import sha256
 from sqlite3 import Connection
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypedDict
 from uuid import uuid4
 
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
-from pydantic.json_schema import SkipJsonSchema
 
 from gpu_console import storage
 from gpu_console.api.automation_rules import Rule, RuleConfig
 from gpu_console.api.resources import (
-    Channel, Id, IdleSchedule, Name, NoticeEvent, NotificationRepeatMinutes,
+    CatalogSpecId, Channel, Id, IdleSchedule, Name, NoticeEvent, NotificationRepeatMinutes,
     NotificationRules, clear_watch_stock, configured_feishu, template_definition,
 )
 from gpu_console.application import automation_rules, watches
@@ -21,11 +20,11 @@ from gpu_console.application.feishu_notices import FeishuEventPolicy
 from gpu_console.application.notifications import PROJECT_ID, list_notifications
 from gpu_console.application.task_config import BootMode, CardlessSpec, SHANGHAI, next_time, run_deadline, shanghai_time, validate_config
 from gpu_console.application.tasks import (
-    TaskListView, TaskStore, TaskTrashAction, encode, require_row, resolve_template, task_snapshot, task_view, termination_pending,
+    RunState, TaskListView, TaskStore, TaskTrashAction, encode, require_row, resolve_template, task_snapshot, task_view, termination_pending,
 )
 from gpu_console.config import Config
 from gpu_console.mcp.auth import require_principal
-from gpu_console.mcp.common import issue_preview, mutate, page, read_preview
+from gpu_console.mcp.common import RequestId, issue_preview, mutate, page, read_preview
 from gpu_console.mcp.server import ConsoleMCPServer
 
 Limit = Annotated[int, Field(ge=1, le=100)]
@@ -40,6 +39,22 @@ TaskEvent = Literal["acquisition_succeeded", "acquisition_expired", "shutdown_re
 ChargeType = Literal["Postpay", "Spot", "Day", "Month"]
 
 
+class TaskTriggerReceipt(TypedDict):
+    run_id: str
+    project_id: str
+    task_id: str
+    state: RunState
+    reason: str | None
+    next_check: int
+
+
+class TestNotificationReceipt(TypedDict):
+    event_id: str
+    project_id: str
+    state: Literal["queued"]
+    channel: Channel
+
+
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -50,37 +65,30 @@ class Zone(Input):
 
 
 class Disk(Input):
-    purpose: Literal["system", "data"]
+    purpose: Literal["data"]
     type: Id
-    size_gb: StrictInt
+    size_gb: int = Field(strict=True, ge=1, le=1_000_000)
 
 
 class MachineSpec(Input):
     gpu_model: Id
-    gpu: StrictInt
-    cpu: StrictInt
-    memory_gb: StrictInt
-    cpu_platform: SkipJsonSchema[Id | None] = None
+    gpu: int = Field(strict=True, ge=1, le=64)
+    cpu: int = Field(strict=True, ge=1, le=4096)
+    memory_gb: int = Field(strict=True, ge=1, le=65536)
     image_id: Id
-    disks: list[Disk] = Field(default_factory=list)
     charge_type: ChargeType
-    quantity: StrictInt | None = None
+    quantity: int | None = Field(default=None, strict=True, ge=1, le=3650, description="包日或包月时必填的计费周期数")
 
 
 class ZoneStorage(Zone):
-    disks: list[Disk] = Field(default_factory=list, max_length=10)
-    shared_storage: dict | None = None
+    disks: list[Disk] = Field(default_factory=list, max_length=9, description="数据盘。系统盘由平台配置。")
+    shared_storage: dict | None = Field(default=None, description="可选共享存储，mode 为 us3 或 cfs_attach，挂载云存储需提供 cfs_id。")
 
 
 class TemplateSpec(MachineSpec):
-    zones: list[Zone]
-    zone_storage: list[ZoneStorage] | None = None
-    shared_storage: dict | None = None
+    zones: list[Zone] = Field(min_length=1, max_length=50, description="按尝试顺序列出可用区。")
+    zone_storage: list[ZoneStorage] = Field(min_length=1, max_length=50, description="为每个所选可用区提供一项存储配置。")
     skip_if_match: bool = True
-
-
-class WatchSpec(MachineSpec, Zone):
-    pass
 
 
 class TaskSchedule(Input):
@@ -97,16 +105,16 @@ class TaskConfig(Input):
     instance_id: Id | None = None
     region: Id | None = None
     zone: Id | None = None
-    zones: list[Zone] | None = None
+    zones: list[Zone] | None = Field(default=None, min_length=1, max_length=50)
     gpu_model: Id | None = None
     gpu: StrictInt | None = None
     cpu: StrictInt | None = None
     memory_gb: StrictInt | None = None
-    cpu_platform: SkipJsonSchema[Id | None] = None
     image_id: Id | None = None
-    disks: list[Disk] | None = None
-    zone_storage: list[ZoneStorage] | None = None
-    shared_storage: dict | None = None
+    zone_storage: list[ZoneStorage] | None = Field(
+        default=None, min_length=1, max_length=50,
+        description="未引用模板的采购任务为每个所选可用区提供一项。",
+    )
     charge_type: ChargeType | None = None
     quantity: StrictInt | None = None
     max_price: str | StrictInt | StrictFloat | None = None
@@ -149,8 +157,7 @@ class TemplateDefinition(Input):
 
 class WatchDefinition(Input):
     name: Name
-    catalog_spec_id: Id | None = None
-    spec: SkipJsonSchema[WatchSpec | None] = None
+    catalog_spec_id: CatalogSpecId = Field(description="使用 gpu_list_inventory 返回的目录规格 ID。")
 
 
 class NotificationSettings(Input):
@@ -313,15 +320,14 @@ def _save_watch(
     conn: Connection, project_id: str, definition: WatchDefinition, *, watch_id: str | None = None,
     expected_version: str | None = None,
 ) -> dict:
-    spec = _values(definition.spec) if definition.spec else None
-    item, created = watches.save(conn, project_id, definition.name, definition.catalog_spec_id, spec,
+    item, created = watches.save(conn, project_id, definition.name, definition.catalog_spec_id,
                                  watch_id=watch_id, expected_version=expected_version)
     return item | {"created": created}
 
 
 def _notice_settings(conn: Connection, config: Config) -> dict:
     settings = storage.get_settings(conn)
-    channels = {"site": True, "feishu": configured_feishu(config, conn)[1], "email": False}
+    channels = {"site": True, "feishu": configured_feishu(config)[1], "email": False}
     row = conn.execute("SELECT error FROM system_status WHERE component='channel_email'").fetchone()
     channels["email"] = row is not None and row["error"] == "configured"
     return {key: settings[key] for key in NotificationSettings.model_fields} | {"channels": channels}
@@ -345,7 +351,7 @@ def _notice_email(address: str | None) -> str | None:
 
 
 def register(server: ConsoleMCPServer, config: Config) -> None:
-    store = TaskStore(config.db, feishu_configured=lambda conn: configured_feishu(config, conn)[1])
+    store = TaskStore(config.db, feishu_configured=lambda _conn: configured_feishu(config)[1])
 
     def reader(name: str, summary: str):
         return server.scoped_tool("read", name=name, description=summary, annotations=ToolAnnotations(
@@ -391,7 +397,7 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
         }
 
     @writer("gpu_create_task", "创建定时任务。采购任务需要同一配置的有效 preview_id。")
-    def create_task(project_id: Id, definition: TaskDefinition, request_id: Id, preview_id: Id | None = None) -> dict[str, Any]:
+    def create_task(project_id: Id, definition: TaskDefinition, request_id: RequestId, preview_id: Id | None = None) -> dict[str, Any]:
         data = {"project_id": project_id, "definition": _values(definition), "preview_id": preview_id}
 
         def execute(conn: Connection) -> dict[str, Any]:
@@ -404,7 +410,7 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
     @writer("gpu_update_task", "用 expected_version 修改定时任务。采购任务需要同一修改的有效 preview_id。")
     def update_task(
         project_id: Id, task_id: Id, definition: TaskDefinition, expected_version: Version,
-        request_id: Id, preview_id: Id | None = None,
+        request_id: RequestId, preview_id: Id | None = None,
     ) -> dict[str, Any]:
         data = {"project_id": project_id, "task_id": task_id, "definition": _values(definition),
                 "expected_version": expected_version, "preview_id": preview_id}
@@ -434,15 +440,15 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
         return mutate(config, "task:" + action, request_id, data, execute)
 
     @writer("gpu_pause_task", "暂停定时任务，并停止尚未提交的运行尝试。")
-    def pause_task(project_id: Id, task_id: Id, request_id: Id) -> dict[str, Any]:
+    def pause_task(project_id: Id, task_id: Id, request_id: RequestId) -> dict[str, Any]:
         return control_task(project_id, task_id, request_id, "pause")
 
     @writer("gpu_resume_task", "恢复定时任务。恢复采购任务需要预览确认。")
-    def resume_task(project_id: Id, task_id: Id, request_id: Id, preview_id: Id | None = None) -> dict[str, Any]:
+    def resume_task(project_id: Id, task_id: Id, request_id: RequestId, preview_id: Id | None = None) -> dict[str, Any]:
         return control_task(project_id, task_id, request_id, "resume", preview_id)
 
     @writer("gpu_delete_task", "取消定时任务，保留其历史运行及云端核对记录。可恢复删除请使用 gpu_trash_task。", destructive=True)
-    def delete_task(project_id: Id, task_id: Id, request_id: Id) -> dict[str, Any]:
+    def delete_task(project_id: Id, task_id: Id, request_id: RequestId) -> dict[str, Any]:
         return control_task(project_id, task_id, request_id, "cancel")
 
     def change_trash(
@@ -459,19 +465,19 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
         return mutate(config, "task:" + action, request_id, data, execute)
 
     @writer("gpu_trash_task", "停止任务的后续调度并移入回收站，可在 7 天内恢复。", destructive=True)
-    def trash_task(project_id: Id, task_id: Id, expected_version: Version, request_id: Id) -> dict[str, Any]:
+    def trash_task(project_id: Id, task_id: Id, expected_version: Version, request_id: RequestId) -> dict[str, Any]:
         return change_trash("trash", project_id, task_id, expected_version, request_id)
 
     @writer("gpu_restore_task", "恢复回收站里的任务。仍有计划的任务会恢复为暂停。")
-    def restore_task(project_id: Id, task_id: Id, expected_version: Version, request_id: Id) -> dict[str, Any]:
+    def restore_task(project_id: Id, task_id: Id, expected_version: Version, request_id: RequestId) -> dict[str, Any]:
         return change_trash("restore", project_id, task_id, expected_version, request_id)
 
     @writer("gpu_purge_task", "彻底删除回收站中已收尾的任务配置，保留历史运行和核对记录。", destructive=True)
-    def purge_task(project_id: Id, task_id: Id, expected_version: Version, request_id: Id) -> dict[str, Any]:
+    def purge_task(project_id: Id, task_id: Id, expected_version: Version, request_id: RequestId) -> dict[str, Any]:
         return change_trash("purge", project_id, task_id, expected_version, request_id)
 
-    @writer("gpu_trigger_task", "立即触发一次任务并返回 run_id。采购任务需要预览确认。")
-    def trigger_task(project_id: Id, task_id: Id, request_id: Id, preview_id: Id | None = None) -> dict[str, Any]:
+    @writer("gpu_trigger_task", "立即触发一次任务。采购任务需要预览确认。用 gpu_get_run 查看 run_id 的结果。")
+    def trigger_task(project_id: Id, task_id: Id, request_id: RequestId, preview_id: Id | None = None) -> TaskTriggerReceipt:
         data = {"project_id": project_id, "task_id": task_id, "preview_id": preview_id}
 
         def execute(conn: Connection) -> dict[str, Any]:
@@ -498,7 +504,7 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
             return automation_rules.get_rule(conn, project_id, rule_id, storage.now())
 
     @writer("gpu_create_rule", "创建和启用空闲关机或开机满时规则，时段按北京时间解释。")
-    def create_rule(project_id: Id, definition: RuleDefinition, request_id: Id) -> dict[str, Any]:
+    def create_rule(project_id: Id, definition: RuleDefinition, request_id: RequestId) -> dict[str, Any]:
         data = _rule_model(project_id, definition)
         return mutate(config, "rule:create", request_id, data, lambda conn: automation_rules.save_bound_rule(
             conn, data, storage.now(),
@@ -506,7 +512,7 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
 
     @writer("gpu_update_rule", "按当前 expected_version 修改规则，项目、绑定实例和规则类型保持原值。")
     def update_rule(
-        project_id: Id, rule_id: Id, definition: RuleDefinition, expected_version: Version, request_id: Id,
+        project_id: Id, rule_id: Id, definition: RuleDefinition, expected_version: Version, request_id: RequestId,
     ) -> dict[str, Any]:
         rule = _rule_model(project_id, definition)
         data = {"project_id": project_id, "rule_id": rule_id, "definition": rule, "expected_version": expected_version}
@@ -529,15 +535,15 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
         return mutate(config, "rule:" + action, request_id, data, execute)
 
     @writer("gpu_pause_rule", "暂停规则并取消未发送的自动化运行。")
-    def pause_rule(project_id: Id, rule_id: Id, request_id: Id) -> dict[str, Any]:
+    def pause_rule(project_id: Id, rule_id: Id, request_id: RequestId) -> dict[str, Any]:
         return control_rule(project_id, rule_id, request_id, "pause")
 
     @writer("gpu_resume_rule", "恢复规则并从新的采样开始评估。")
-    def resume_rule(project_id: Id, rule_id: Id, request_id: Id) -> dict[str, Any]:
+    def resume_rule(project_id: Id, rule_id: Id, request_id: RequestId) -> dict[str, Any]:
         return control_rule(project_id, rule_id, request_id, "resume")
 
     @writer("gpu_delete_rule", "删除规则，保留历史和已发送操作的核对记录。", destructive=True)
-    def delete_rule(project_id: Id, rule_id: Id, request_id: Id) -> dict[str, Any]:
+    def delete_rule(project_id: Id, rule_id: Id, request_id: RequestId) -> dict[str, Any]:
         return control_rule(project_id, rule_id, request_id, "archive")
 
     @reader("gpu_list_templates", "按项目分页查看规格模板。")
@@ -552,7 +558,7 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
             return _template(conn, project_id, template_id)
 
     @writer("gpu_create_template", "创建项目的实例规格模板。")
-    def create_template(project_id: Id, definition: TemplateDefinition, request_id: Id) -> dict[str, Any]:
+    def create_template(project_id: Id, definition: TemplateDefinition, request_id: RequestId) -> dict[str, Any]:
         data = {"project_id": project_id, "definition": _values(definition)}
 
         def execute(conn: Connection) -> dict[str, Any]:
@@ -581,7 +587,7 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
     @writer("gpu_update_template", "修改规格模板。影响已启用的采购任务时需要有效 preview_id。")
     def update_template(
         project_id: Id, template_id: Id, expected_version: Version, definition: TemplateDefinition,
-        request_id: Id, preview_id: Id | None = None,
+        request_id: RequestId, preview_id: Id | None = None,
     ) -> dict[str, Any]:
         data = {"project_id": project_id, "template_id": template_id, "expected_version": expected_version,
                 "definition": _values(definition), "preview_id": preview_id}
@@ -598,7 +604,7 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
         return mutate(config, "template:update", request_id, data, execute)
 
     @writer("gpu_delete_template", "删除项目模板。需先解除仍可运行的任务对模板的引用。", destructive=True)
-    def delete_template(project_id: Id, template_id: Id, request_id: Id) -> dict[str, Any]:
+    def delete_template(project_id: Id, template_id: Id, request_id: RequestId) -> dict[str, Any]:
         data = {"project_id": project_id, "template_id": template_id}
 
         def execute(conn: Connection) -> dict[str, Any]:
@@ -624,13 +630,13 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
             return _watch(conn, project_id, watch_id)
 
     @writer("gpu_create_watch", "关注平台目录中的规格，使用其对应资源池的余量。")
-    def create_watch(project_id: Id, definition: WatchDefinition, request_id: Id) -> dict[str, Any]:
+    def create_watch(project_id: Id, definition: WatchDefinition, request_id: RequestId) -> dict[str, Any]:
         data = {"project_id": project_id, "definition": _values(definition)}
         return mutate(config, "watch:create", request_id, data, lambda conn: _save_watch(conn, project_id, definition))
 
     @writer("gpu_update_watch", "按 expected_version 修改关注名称或绑定的平台规格。")
     def update_watch(
-        project_id: Id, watch_id: Id, definition: WatchDefinition, expected_version: Id, request_id: Id,
+        project_id: Id, watch_id: Id, definition: WatchDefinition, expected_version: Id, request_id: RequestId,
     ) -> dict[str, Any]:
         data = {"project_id": project_id, "watch_id": watch_id, "definition": _values(definition),
                 "expected_version": expected_version}
@@ -639,7 +645,7 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
         ))
 
     @writer("gpu_delete_watch", "取消指定项目的库存关注并清理其检测记录。", destructive=True)
-    def delete_watch(project_id: Id, watch_id: Id, request_id: Id) -> dict[str, Any]:
+    def delete_watch(project_id: Id, watch_id: Id, request_id: RequestId) -> dict[str, Any]:
         data = {"project_id": project_id, "watch_id": watch_id}
 
         def execute(conn: Connection) -> dict[str, Any]:
@@ -662,7 +668,7 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
         return {"items": [_notice_public(item) for item in result["items"]], "next_cursor": result["next_cursor"]}
 
     @writer("gpu_read_notification", "标记指定项目的站内通知为已读。")
-    def read_notification(project_id: Id, notification_id: NotificationId, request_id: Id) -> dict[str, Any]:
+    def read_notification(project_id: Id, notification_id: NotificationId, request_id: RequestId) -> dict[str, Any]:
         data = {"project_id": project_id, "notification_id": notification_id}
 
         def execute(conn: Connection) -> dict[str, Any]:
@@ -676,7 +682,7 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
         return mutate(config, "notification:read", request_id, data, execute)
 
     @writer("gpu_retry_notification", "重新排队指定项目中投递失败的飞书或邮件通知。")
-    def retry_notification(project_id: Id, notification_id: NotificationId, request_id: Id) -> dict[str, Any]:
+    def retry_notification(project_id: Id, notification_id: NotificationId, request_id: RequestId) -> dict[str, Any]:
         data = {"project_id": project_id, "notification_id": notification_id}
 
         def execute(conn: Connection) -> dict[str, Any]:
@@ -696,7 +702,7 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
             return _notice_settings(conn, config)
 
     @writer("gpu_update_notification_settings", "修改全局通知策略、使用渠道及收件地址。")
-    def update_notification_settings(changes: NotificationSettings, request_id: Id) -> dict[str, Any]:
+    def update_notification_settings(changes: NotificationSettings, request_id: RequestId) -> dict[str, Any]:
         data = changes.model_dump(exclude_unset=True)
 
         def execute(conn: Connection) -> dict[str, Any]:
@@ -714,8 +720,8 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
 
         return mutate(config, "notification:settings", request_id, data, execute)
 
-    @writer("gpu_test_notification", "向已配置的指定渠道排队发送一条测试通知，返回通知事件 ID。")
-    def test_notification(project_id: Id, channel: Channel, request_id: Id, recipient: str | None = None) -> dict[str, Any]:
+    @writer("gpu_test_notification", "向已配置的渠道排队发送测试通知。用 event_id 调用 gpu_list_notifications 查看投递结果。")
+    def test_notification(project_id: Id, channel: Channel, request_id: RequestId, recipient: str | None = None) -> TestNotificationReceipt:
         data = {"project_id": project_id, "channel": channel, "recipient": recipient}
 
         def execute(conn: Connection) -> dict[str, Any]:

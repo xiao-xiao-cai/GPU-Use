@@ -9,7 +9,7 @@ from gpu_console.application import watches
 from gpu_console.application import resource_notices
 from gpu_console.application.idle_notices import SAMPLE_FRESHNESS, active_sample, notice_context
 from gpu_console.application.notice_policies import idle_permitted
-from gpu_console.application.task_config import validate_spec
+from gpu_console.application.task_config import COMPUTE_FIELDS
 from gpu_console.application.tasks import RUN_BUSINESS_COLUMNS, RUN_LINKED_SHUTDOWN_JOIN, run_with_business
 
 EVENT_TYPE = """CASE
@@ -31,7 +31,7 @@ EVENT_TYPE = """CASE
     WHEN event_id GLOB '*:review' THEN 'review'
     WHEN event_id GLOB '*:shutdown-pending' THEN 'shutdown-pending'
     WHEN event_id GLOB '*:shutdown-outcome' OR event_id GLOB '*:shutdown-confirmed' THEN 'shutdown-outcome'
-    ELSE 'legacy'
+    ELSE 'other'
 END"""
 PROJECT_ID = """CASE WHEN json_type(payload,'$.project_id')='text'
     THEN NULLIF(json_extract(payload,'$.project_id'),'') END"""
@@ -163,7 +163,7 @@ def _idle_business(
     if (
         context and context.threshold == settings["idle_threshold"] and instance.get("state") == "Running"
         and instance.get("start_time") == context.started_at and not snapshot["error"]
-        and context.gpu_count in (None, instance.get("gpu"))
+        and context.gpu_count == instance.get("gpu")
         and latest is not None and 0 <= now - latest <= SAMPLE_FRESHNESS
     ):
         sampled_at = active_sample(conn, project_id, instance_id, context, now)
@@ -181,44 +181,19 @@ def _idle_business(
     }
 
 
-def _watch_spec(spec: object) -> dict | None:
-    if not isinstance(spec, dict):
-        return None
-    location = {"region": spec.get("region"), "zone": spec.get("zone")}
-    try:
-        validated = validate_spec(spec | {"zones": [location]}, purchasing=False, pool_only=True)
-        validated.pop("stock_pool")
-    except ValueError:
-        return None
-    return validated.pop("zones")[0] | validated
-
-
-def _winning_spec(run: dict) -> dict | None:
-    result, config = run["result"], run["snapshot"].get("config", {})
-    zones = [zone for zone in config.get("zones", []) if isinstance(zone, dict) and "zone" in zone and "region" in zone]
-    reported = result.get("spec")
-    if isinstance(reported, dict):
-        if reported.get("project_id", run["project_id"]) != run["project_id"]:
-            return None
-        region, zone = reported.get("region"), reported.get("zone")
-        if (region != result.get("region", region) or zone != result.get("zone", zone)
-            or {"region": region, "zone": zone} not in zones):
-            return None
-        return _watch_spec(reported)
-    winning_zones = [zone for zone in zones if zone["zone"] == result.get("zone")
-                     and zone["region"] == result.get("region", zone["region"])]
-    return _watch_spec(config | winning_zones[0]) if len(winning_zones) == 1 else None
-
-
 def _stock_business(
     conn: Connection, run: dict, watches_by_project: dict[str, dict[str, str]], now: int,
 ) -> dict:
-    spec = _winning_spec(run)
-    if spec is None:
+    result, config = run["result"], run["snapshot"]["config"]
+    key = result.get("catalog_spec_id")
+    location = {field: result.get(field) for field in ("region", "zone")}
+    if not key or not any(all(zone.get(field) == value for field, value in location.items()) for zone in config["zones"]):
+        return {}
+    spec = location | {field: config[field] for field in COMPUTE_FIELDS}
+    if key != watches.catalog_spec_id(spec):
         return {}
     project_id = run["project_id"]
     destination = {"page": "inventory", "project_id": project_id}
-    key = watches.catalog_spec_id(spec)
     if project_id not in watches_by_project:
         watches_by_project[project_id] = {
             row["catalog_spec_id"]: row["watch_id"] for row in conn.execute(
@@ -226,7 +201,7 @@ def _stock_business(
             )
         }
     watch_id = watches_by_project[project_id].get(key)
-    destination.update({"watch_id": watch_id} if watch_id else {"spec": spec})
+    destination.update({"watch_id": watch_id} if watch_id else {"catalog_spec_id": key})
     combos = watches.current_catalog(conn)
     if key not in combos:
         return {"status": "unknown", "label": "待核对平台目录规格", "destination": destination}

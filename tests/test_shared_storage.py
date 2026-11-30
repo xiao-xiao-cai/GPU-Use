@@ -1,3 +1,4 @@
+import json
 from decimal import Decimal
 
 import pytest
@@ -5,6 +6,7 @@ import pytest
 from gpu_console import storage
 from gpu_console.adapters.compshare import CloudError
 from gpu_console.application.tasks import TaskStore, insert_run
+from gpu_console.application.task_config import COMPUTE_FIELDS
 from gpu_console.worker import tasks
 from test_compshare import SPEC, Wire, client
 from test_task_runner import NOW, Clock, FakeCloud
@@ -123,14 +125,20 @@ def worker(tmp_path, monkeypatch):
     storage.initialize(store.path)
     with storage.connect(store.path) as conn, storage.transaction(conn):
         storage.set_settings(conn, {"task_stock_seconds": 1})
+        compute = {key: SPEC[key] for key in ("gpu", "cpu", "memory_gb")}
+        listing = {key: SPEC[key] for key in ("region", "zone", "gpu_model")} | {
+            "instance_type": "uhost", "specs": [compute | {"cpu_platforms": [SPEC["cpu_platform"]]}],
+        }
+        conn.execute("INSERT INTO snapshots VALUES ('catalog','',?,?,NULL)", (json.dumps([listing]), NOW))
     monkeypatch.setattr(tasks, "verify_purchase_spec", lambda *_: None)
     return store, CfsCloud()
 
 
 def _run(store, *, intent=CREATE, retry=True, project_id=SPEC["project_id"], window=1200, reuse=False):
-    config = SPEC | {
-        "zones": [{key: SCOPE[key] for key in ("region", "zone", "zone_id")}],
-        "max_price": "5", "skip_if_match": reuse, "purchase_limit": 1, "shared_storage": intent,
+    zone = {key: SCOPE[key] for key in ("region", "zone")}
+    config = {key: SPEC[key] for key in (*COMPUTE_FIELDS, "image_id", "quantity")} | {
+        "zones": [zone], "zone_storage": [zone | {"disks": SPEC["disks"], "shared_storage": intent}],
+        "max_price": "5", "skip_if_match": reuse, "purchase_limit": 1,
     }
     snapshot = {"name": "测试购置", "kind": "acquire", "project_id": project_id, "config": config,
                 "window_seconds": window, "channels": [], "purchase_retry": retry}

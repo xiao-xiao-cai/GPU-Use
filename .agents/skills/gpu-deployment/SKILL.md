@@ -100,7 +100,7 @@ allowed-tools: Read, Glob, Grep, Bash
 )
 ```
 
-涉及 MCP 或入口变更时，从测试回环地址用虚拟 Key 完成 Streamable HTTP 握手、工具发现和一次只读调用。核对独立入口拒绝无 Key 的请求，同时确认网页端口的 `/mcp` 返回 `404`。涉及数据库时，用旧版结构的隔离数据核对升级和读回，并验证旧程序能否读取升级后的库。涉及 Key 迁移时，同时验证迁移前后访问与撤销行为。回环测试不能替代正式入口联调。
+涉及 MCP 或入口变更时，从测试回环地址用虚拟 Key 完成 Streamable HTTP 握手、工具发现和一次只读调用。核对独立入口拒绝无 Key 的请求，同时确认网页端口的 `/mcp` 返回 `404`。需要转换实际部署数据库时，在隔离数据上演练备份预检、候选库验收、停服安装和成对回退。通过当前 Web 和 MCP 读回业务记录，核对有效 Key 的权限与撤销状态。正式入口仍需按实际访问路径验收。
 
 - 收尾时移除本轮测试容器、网络和数据目录；强制终止后使用记录的测试项目名和数据目录补做收尾。将部署的候选通过验收后保留至正式切换；仅做测试、验收失败或取消部署时，按本轮记录的摘要和 ID 清理不再使用的候选，不能删除正式服务仍引用的镜像。
 - 若仍有本轮创建的测试标签，使用[定向清理脚本](scripts/cleanup_test_image.py)，传入完整测试标签和完整镜像 ID。该脚本只清理测试标签，不用于删除 GHCR 摘要引用。
@@ -114,14 +114,14 @@ allowed-tools: Read, Glob, Grep, Bash
    docker compose exec -T web gpu-admin backup "/app/data/$backup_name"
    ```
 
-2. 切换前确认备份权限为 `0600`，并确认备份没有尚未合入本体的 WAL。对备份本体用 `mode=ro&immutable=1` 验证 `PRAGMA quick_check` 为 `ok`，且 `gpu_backup_metadata.backup_at` 与本轮命令回执相符。校验通过的本轮备份和原有备份一起保留至正式切换验收结束。
+2. 切换前确认备份权限为 `0600`，并确认备份没有尚未合入本体的 WAL。对备份本体用 `mode=ro&immutable=1` 验证 `PRAGMA quick_check` 为 `ok`，且 `gpu_backup_metadata.backup_at` 与本轮命令回执相符。需要转换结构时，在线备份用于预检，`migrate-db --install` 在停服后生成本轮最终备份。校验通过的备份一起保留至正式切换验收结束。
 3. 三个服务均确认健康、实际运行预期镜像 ID 且正式入口验收通过后，本机只保留本轮升级前的这一份数据库备份。盘点 `data/` 和 `data/backups/` 中带管理台备份元数据的部署备份，逐项按已核对的路径删除其余副本和无占用的伴随文件，不用通配符删除，不额外留副本。保留生产库 `data/console.sqlite3`、生产库的伴随文件、锁文件及无关数据。再次核对备份清单只余一份，并记录保留路径。首次部署没有旧库时不创建备份。
 4. 切换失败时先保护原有备份并完成回退核对。回退验收通过后，只保留当前正式版本原有的上一版备份；若没有原有效备份，则只保留本轮通过校验的一份。
 
 ## 正式切换与回退
 
-1. 正式切换和回退使用与测试相同的本机 Docker socket。旧库备份校验通过后，用旧版配置执行 `docker compose stop worker`，防止旧 worker 在数据库迁移期间继续执行任务。只把已验收的摘要引用写入宿主机部署 `.env` 的 `GPU_IMAGE` 项，保留其他字段及文件权限，并清除 shell 中覆盖它的 `GPU_IMAGE`。用 `docker compose config --images` 核实三个服务选择该摘要，再用 `docker image inspect` 核对本机 ID 与测试记录相同。旧镜像只临时留到正式验收结束。
-2. 已部署的宿主机执行 `docker compose up -d --no-build --pull never --wait --wait-timeout 120`。首次部署按仓库 `README.md` 准备数据目录、凭据权限和访问控制。改变绑定地址或端口前检查实际部署的防火墙及反代配置。上线后检查 `web` 和 `mcp` 的 `/healthz` 及 `gpu-admin worker-health`，核对下列输出，并从正式服务的实际入口验证本轮功能。每个服务必须有容器，实际镜像 ID 必须等于本轮记录的 ID，健康状态必须为 `healthy`。
+1. 正式切换和回退使用与测试相同的本机 Docker socket。核对备份及正式入口的访问控制。首次部署按仓库 `README.md` 准备数据目录、凭据权限和访问控制。改变绑定地址或端口前检查实际部署的防火墙及反代配置。已有数据库需要转换时，按下节执行停服安装与验收；同一数据库结构内切换时，备份通过后停止 worker 和受影响的服务。
+2. 将已验收的摘要写入宿主机部署 `.env` 的 `GPU_IMAGE`，保留其他字段及文件权限，清除 shell 中覆盖它的 `GPU_IMAGE`。用 `docker compose config --images` 核实三个服务选择该摘要，再用 `docker image inspect` 核对本机 ID 与测试记录相同。完成适用的数据库验收后执行 `docker compose up -d --no-build --pull never --wait --wait-timeout 120`。检查 `web` 和 `mcp` 的 `/healthz` 及 `gpu-admin worker-health`，核对下列输出，并从正式服务的实际入口验证本轮功能。每个服务必须有容器，实际镜像 ID 必须等于本轮记录的 ID，健康状态必须为 `healthy`。
 
    ```bash
    for service in web mcp worker; do
@@ -130,8 +130,18 @@ allowed-tools: Read, Glob, Grep, Bash
    done
    ```
 
-3. 切换失败时恢复原 `GPU_IMAGE` 和对应版本的 Compose；确认旧版可读取当前库后，用尚未回收的旧镜像启动并重新验收，再清理失败版本。已清理旧镜像后主动回退时，从 GHCR 按该版本已记录的摘要重新拉取，先隔离验收，再按正式切换流程操作。镜像回退不自动恢复 SQLite；数据不兼容时先停止切换并确认恢复方案，避免覆盖切换期间写入的数据。
+3. 切换失败时，按数据库所处阶段执行恢复。同一结构内恢复原 `GPU_IMAGE` 和对应 Compose 后重新验收。结构已切换且 worker 尚未启动时，先按下节换回本轮切换前备份，再恢复原摘要和 Compose。若已开放新提交或启动后台，先核对切换以来的云端操作、订单、通知和数据库写入，确认回退后的对账方案。已回收镜像时从 GHCR 按记录的摘要重新拉取并隔离验收。
 4. 正式验收通过后，使用 `docker image ls --digests --no-trunc` 盘点本项目 GHCR 引用、本项目遗留标签和已知 ID。逐一核对待删摘要或完整标签当前指向的 ID，并检查包含已停止容器在内的引用。只对确认不再使用的项目引用执行 `docker image rm --no-prune "$old_ref"`。已无标签和摘要引用但能确认归属且无容器引用的旧镜像，可按完整 ID 定向删除。清理后再次盘点；不做全局 prune、强制删除或远端删除。存在未确认的归属或引用时，保留并报告阻塞，不声称已清理完。
+
+### 停服转换并核对 SQLite
+
+使用目标镜像，在在线备份副本上运行 `gpu-admin migrate-db --source <备份> --check --hold-seconds <预计维护秒数>`。按 `blockers` 中的项目记录处理并重新备份。需要隔离读回时，以 `--output <未占用路径>` 生成候选库。只对本轮副本运行隔离实例，最终切换以停服后的数据库为准。
+
+1. 临时限制 Web 和 MCP 的访问，只允许维护人员处理在途预约、回执和通知。让 worker 完成已接受的操作，核对预计维护窗口内的任务，随后用当前部署配置运行 `docker compose stop web mcp worker`。记录原摘要与 Compose 修订，再按上节设置目标摘要。
+2. 用目标镜像执行 `docker compose run --rm --no-deps web gpu-admin migrate-db --install /app/data/<最终备份名> --hold-seconds <预计维护秒数>`。只有 `ready=true` 才开始验收。`--install` 用停服时点的最终备份生成并原子安装当前库。若返回阻塞项，按回执处理后用新的备份路径重试。为回退保留报告对应的最终备份。
+3. 保持 worker 停止，执行 `GPU_READ_ONLY=1 docker compose up -d --no-build --pull never --wait web mcp`。仅向验收人员开放入口，使用管理员账号及现有 Key 核对读取。至少核对待处理运行、历史回执、实例档案、账单和库存趋势。`GPU_READ_ONLY` 限制云端写操作，验收人员只执行登录、工具发现和业务查询。
+4. 确认启用的通知渠道均已配置，用 `docker compose run --rm --no-deps web gpu-admin migrate-db --resume-check --hold-seconds 120` 检查恢复启动时段。定时任务或运行时长关机规则会进入执行范围时，保持后台停止并确认是否改期或暂停。复核成功后立即按 `.env` 启动三个服务，核对健康及正式入口。记录最终备份和原摘要的对应关系。
+5. 若要在读回验收阶段回退，停止三个服务，用目标镜像执行 `docker compose run --rm --no-deps web gpu-admin migrate-db --rollback /app/data/<最终备份名>`，随后按原 Compose 修订和摘要启动并验收。`--rollback` 校验该次安装记录及最终备份，适用范围到 worker 启动前。
 
 ## 交付与 Gotchas
 

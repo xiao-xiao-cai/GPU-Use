@@ -3,11 +3,10 @@ import { computed, onScopeDispose, ref, watch } from 'vue'
 import { request, type FeishuReceiveIdType, type FeishuSettings, type Settings } from '../api/client'
 import { errorMessage } from '../display'
 
-const props = defineProps<{ config: FeishuSettings | null; legacy: boolean }>()
+const props = defineProps<{ config: FeishuSettings | null }>()
 const emit = defineEmits<{ saved: [settings: Settings] }>()
 const open = defineModel<boolean>({ required: true })
 const current = ref<FeishuSettings | null>(null)
-const storedMode = ref<'app' | 'webhook' | null>(null)
 const mode = ref<'app' | 'webhook'>('app')
 const webhook = ref('')
 const signingSecret = ref('')
@@ -27,14 +26,13 @@ const receiverOptions = {
   chat_id: { label: '群会话 ID', placeholder: '填写以 oc_ 开头的群会话 ID' },
 } satisfies Record<FeishuReceiveIdType, { label: string; placeholder: string }>
 const currentApp = computed(() => current.value?.mode === 'app' ? current.value : null)
-const currentWebhook = computed(() => current.value?.mode === 'app' ? null : current.value)
+const currentWebhook = computed(() => current.value?.mode === 'webhook' ? current.value : null)
 const keepAppSecret = computed(() => Boolean(currentApp.value && appId.value.trim() === currentApp.value.app_id))
 
 watch(open, visible => {
   const config = visible ? props.config : null
   current.value = config
-  storedMode.value = config?.mode ?? (config || (visible && props.legacy) ? 'webhook' : null)
-  mode.value = storedMode.value ?? 'app'
+  mode.value = config?.mode ?? 'app'
   webhook.value = ''
   signingSecret.value = ''
   removeSignature.value = false
@@ -111,14 +109,13 @@ onScopeDispose(() => saveRequest?.abort())
           <ElRadio value="webhook">群自定义机器人</ElRadio>
         </ElRadioGroup>
       </ElFormItem>
-      <ElAlert v-if="storedMode && mode !== storedMode" class="feishu-notice"
-        title="保存后，飞书通知将使用所选的机器人配置。" type="info" :closable="false" />
-      <ElAlert v-else-if="legacy" class="feishu-notice"
-        title="当前使用服务器上的 Webhook。若要更换，请填写新的 Webhook 地址。" type="info" :closable="false" />
+      <ElAlert v-if="current && mode !== current.mode" class="feishu-notice"
+        title="保存后，飞书通知将切换到所选机器人。" type="warning" :closable="false" />
       <template v-if="mode === 'app'">
-        <p class="feishu-instructions">
-          在飞书开放平台打开企业自建应用，启用机器人，开通以应用身份发送消息的权限（<code>im:message:send_as_bot</code>）。发布版本并设置成员可用范围，在「凭证与基础信息」复制 App ID 和 App Secret。
-        </p>
+        <details class="disclosure">
+          <summary>获取应用凭据</summary>
+          <p>在飞书开放平台启用自建应用的机器人，开通 <code>im:message:send_as_bot</code>，发布并设置成员可用范围。在「凭证与基础信息」复制 App ID 和 App Secret。</p>
+        </details>
         <ElFormItem label="App ID" required>
           <ElInput v-model="appId" placeholder="以 cli_ 开头" maxlength="128" required />
         </ElFormItem>
@@ -138,9 +135,10 @@ onScopeDispose(() => saveRequest?.abort())
         <p v-if="receiveIdType === 'chat_id'" class="feishu-instructions">请先把应用机器人添加到目标群。</p>
       </template>
       <template v-else>
-        <p class="feishu-instructions">
-          在飞书群的「群机器人」中添加「自定义机器人」，复制 Webhook 地址。如果机器人开启了签名校验或自定义关键词，请填写对应值。
-        </p>
+        <details class="disclosure">
+          <summary>获取 Webhook 地址</summary>
+          <p>在飞书群的「群机器人」中添加「自定义机器人」。开启签名校验或自定义关键词时，请填写对应值。</p>
+        </details>
         <ElFormItem label="Webhook 地址" :required="!currentWebhook">
           <ElInput v-model="webhook" type="password" show-password autocomplete="new-password" maxlength="2048"
             :required="!currentWebhook" :placeholder="currentWebhook ? '已配置，留空保留' : '粘贴飞书机器人 Webhook 地址'" />

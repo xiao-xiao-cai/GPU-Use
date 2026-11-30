@@ -9,8 +9,7 @@ from gpu_console import storage
 from gpu_console.adapters.compshare import CloudError, CompShare
 from gpu_console.application import inventory_prices
 from gpu_console.application.instance_quotes import QUOTE_SECONDS
-from gpu_console.application.purchase_options import platform_candidates
-from gpu_console.application.task_config import SPEC_FIELDS
+from gpu_console.application.purchase_options import platform_candidates, purchase_specs
 
 
 class QuoteWorker:
@@ -30,12 +29,7 @@ class QuoteWorker:
         if row is None:
             return False
         config = json.loads(row["config"])
-        spec = {key: config[key] for key in (*SPEC_FIELDS, "quantity", "disks") if key in config}
-        zone = config["zones"][0]
-        spec.update({key: zone[key] for key in ("region", "zone", "shared_storage") if key in zone},
-                    project_id=row["project_id"])
-        if config.get("cpu_auto"):
-            spec["cpu_auto"] = True
+        spec = purchase_specs(config)[0] | {"project_id": row["project_id"]}
         price, reason = None, "无法核实目标规格的库存"
         try:
             with storage.connect(self.path) as conn:
@@ -45,8 +39,7 @@ class QuoteWorker:
         for candidate in candidates:
             price, reason = self._quote(candidate)
             if price is not None:
-                if config.get("cpu_auto"):
-                    config.update(cpu_platform=candidate["cpu_platform"], cpu_locked=True)
+                config["cpu_platform"] = candidate["cpu_platform"]
                 break
         now = self.now()
         with storage.connect(self.path) as conn:

@@ -258,9 +258,9 @@ def _inventory_disks(value: Any) -> list[dict[str, Any]] | None:
             return None
         is_boot = item.get("IsBoot")
         disk_type = _identifier(item.get("DiskType"))
-        legacy_type = _identifier(item.get("Type"))
-        if not disk_type and legacy_type in DISK_SKUS:
-            disk_type = legacy_type
+        provider_type = _identifier(item.get("Type"))
+        if not disk_type and provider_type in DISK_SKUS:
+            disk_type = provider_type
         size = _integer(item.get("Size"))
         boot = _flag(is_boot)
         if boot is None or not disk_type or not size:

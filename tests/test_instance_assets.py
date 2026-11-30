@@ -350,23 +350,6 @@ def test_stopped_instance_probes_last_gpu_configuration_after_cardless_boot_and_
     assert other["stock"]["required_cards"] is None and other["stock"]["uses_saved_spec"] is False
 
 
-@pytest.mark.parametrize("embedded", [False, True])
-def test_existing_instance_snapshot_seeds_durable_gpu_boot_spec(console, embedded):
-    web, db, _ = console
-    original = INSTANCE | {"support_without_gpu_start": True, "cpu_platform": "Intel/EmeraldRapids"}
-    stopped = original | {"gpu": 0, "cpu": 4, "memory_gb": 8, "cpu_platform": "Amd/Epyc2"}
-    compute = {field: original[field] for field in ("gpu", "cpu", "memory_gb", "cpu_platform")}
-    legacy = stopped | {"gpu_boot_spec": compute} if embedded else original
-    with storage.connect(db) as conn:
-        conn.execute("DROP TABLE instance_gpu_boot_specs")
-        snapshot(conn, "instances", PROJECT, [legacy])
-    storage.initialize(db)
-    with storage.connect(db) as conn:
-        snapshot(conn, "instances", PROJECT, [stopped])
-    [item] = web.get("/api/instances", params={"project_id": PROJECT}).json()["data"]
-    assert item["stock"]["required_cards"] == original["gpu"] and item["stock"]["uses_saved_spec"] is True
-
-
 @pytest.mark.parametrize("gpu", [0, None])
 def test_stopped_instance_with_unknown_boot_configuration_still_shows_its_pool(console, gpu):
     web, db, now = console

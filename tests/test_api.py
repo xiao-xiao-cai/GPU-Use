@@ -14,6 +14,7 @@ from gpu_console.api import create_app
 from gpu_console.application.tasks import TaskStore, insert_run
 from gpu_console.config import Config
 from gpu_console.storage.feishu import FeishuAppSettings, FeishuSettings, read_feishu_settings
+from gpu_console.storage import refresh
 from gpu_console.worker.outbox import Outbox
 
 
@@ -50,10 +51,14 @@ def test_admin_session_and_csrf_guard(console):
     assert client.get("/api/projects").headers["cache-control"] == "no-store"
     request = {"kind": "instances", "project_id": "proj"}
     assert client.post("/api/refresh", json=request).status_code == 403
-    for _ in range(2):
-        assert client.post("/api/refresh", json=request, headers=headers).status_code == 202
+    receipts = [client.post("/api/refresh", json=request, headers=headers) for _ in range(2)]
+    assert all(response.status_code == 202 for response in receipts)
+    ids = [response.json()["id"] for response in receipts]
+    assert ids[0] != ids[1]
     with storage.connect(config.db) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM refresh_requests").fetchone()[0] == 1
+        pending = refresh.pending(conn)
+        assert list(pending) == [("instances", "proj")]
+        assert all(refresh.get(conn, batch_id)["state"] == "queued" for batch_id in ids)
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert client.post("/api/logout", headers=headers).status_code == 200
     assert client.get("/api/projects").status_code == 401
@@ -105,7 +110,7 @@ def test_feishu_settings_keep_credentials_private_and_apply_to_running_worker(co
     secret = "virtual-signing-secret"
     webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/virtual-webhook-token"
     legacy_webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/legacy-webhook-token"
-    body = {"webhook_url": webhook, "signing_secret": secret, "keyword": "GPU 提醒"}
+    body = {"mode": "webhook", "webhook_url": webhook, "signing_secret": secret, "keyword": "GPU 提醒"}
     config.secrets_dir.mkdir()
     (config.secrets_dir / "feishu-settings").mkdir(mode=0o700)
     with storage.connect(config.db) as conn:
@@ -133,10 +138,10 @@ def test_feishu_settings_keep_credentials_private_and_apply_to_running_worker(co
     outbox = Outbox(config.db, channels)
     with storage.connect(config.db) as conn:
         storage.record_status(conn, "channel_feishu", True, "configured")
-    assert client.get("/api/settings").json()["channels"]["feishu"] is True
-    assert client.post(test_path, json=test_body, headers=headers).status_code == 202
+    assert client.get("/api/settings").json()["channels"]["feishu"] is False
+    assert client.post(test_path, json=test_body, headers=headers).status_code == 409
     outbox.tick()
-    assert calls[0][0] == legacy_webhook
+    assert calls == []
 
     for invalid in (
         {"webhook_url": "https://other.invalid/" + secret},
@@ -151,15 +156,16 @@ def test_feishu_settings_keep_credentials_private_and_apply_to_running_worker(co
 
     saved = client.put(settings_path, json=body, headers=headers)
     assert saved.status_code == 200
-    assert saved.json()["feishu"] == {"signing_configured": True, "keyword": "GPU 提醒"}
+    assert saved.json()["feishu"] == {"mode": "webhook", "signing_configured": True, "keyword": "GPU 提醒"}
     assert saved.json()["channels"]["feishu"] is True
     assert secret not in saved.text and "virtual-webhook-token" not in saved.text
     config_file, = (config.secrets_dir / "feishu-settings").glob("*.json")
     assert S_IMODE(config_file.stat().st_mode) == 0o600
 
-    changed = client.put(settings_path, json={"keyword": "训练告警"}, headers=headers)
+    assert client.put(settings_path, json={"keyword": "训练告警"}, headers=headers).status_code == 422
+    changed = client.put(settings_path, json={"mode": "webhook", "keyword": "训练告警"}, headers=headers)
     assert changed.status_code == 200
-    assert changed.json()["feishu"] == {"signing_configured": True, "keyword": "训练告警"}
+    assert changed.json()["feishu"] == {"mode": "webhook", "signing_configured": True, "keyword": "训练告警"}
     queued = client.post(test_path, json=test_body, headers=headers)
     assert queued.status_code == 202
     outbox.tick()
@@ -170,10 +176,10 @@ def test_feishu_settings_keep_credentials_private_and_apply_to_running_worker(co
     assert receipt.json()["items"][0]["state"] == "delivered"
     assert secret not in receipt.text and "virtual-webhook-token" not in receipt.text
 
-    unsigned = client.put(settings_path, json={"signing_secret": None, "keyword": ""}, headers=headers)
+    unsigned = client.put(settings_path, json={"mode": "webhook", "signing_secret": None, "keyword": ""}, headers=headers)
     assert unsigned.status_code == 200
     with TestClient(create_app(config), cookies=client.cookies) as restarted:
-        assert restarted.get("/api/settings").json()["feishu"] == {"signing_configured": False, "keyword": ""}
+        assert restarted.get("/api/settings").json()["feishu"] == {"mode": "webhook", "signing_configured": False, "keyword": ""}
     assert client.post(test_path, json=test_body, headers=headers).status_code == 202
     outbox.tick()
     target, message = calls[-1]
@@ -204,7 +210,7 @@ def test_feishu_app_settings_switch_modes_and_keep_the_secret_write_only(console
     assert client.put(settings_path, json=body).status_code == 403
 
     webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/virtual-webhook"
-    assert client.put(settings_path, json={"keyword": "GPU", "webhook_url": webhook_url}, headers=headers).is_success
+    assert client.put(settings_path, json={"mode": "webhook", "keyword": "GPU", "webhook_url": webhook_url}, headers=headers).is_success
     response = client.put(settings_path, json=public, headers=headers)
     assert response.status_code == 422
     assert read_feishu_settings(config.secrets_dir) == FeishuSettings(webhook_url, keyword="GPU")
@@ -243,7 +249,7 @@ def test_feishu_app_settings_switch_modes_and_keep_the_secret_write_only(console
     webhook = {"mode": "webhook", "keyword": ""}
     assert client.put(settings_path, json=webhook, headers=headers).status_code == 422
     reverted = client.put(settings_path, json=webhook | {"webhook_url": webhook_url}, headers=headers)
-    assert reverted.json()["feishu"] == {"keyword": "", "signing_configured": False}
+    assert reverted.json()["feishu"] == {"mode": "webhook", "keyword": "", "signing_configured": False}
     assert read_feishu_settings(config.secrets_dir) == FeishuSettings(webhook_url)
 
 
@@ -409,11 +415,13 @@ def test_cancel_shutdown_review_queues_readback_once(console, monkeypatch):
     headers = {"x-csrf-token": client.post("/api/login", json=login).json()["csrf_token"]}
     assert client.post(review_path).status_code == 403
     assert client.post("/api/runs/absent/review-shutdown", headers=headers).status_code == 404
+    assert client.post(review_path, params={"project_id": "p2"}, headers=headers).status_code == 404
     for key in ("other_kind", "other_state"):
         assert client.post(f"/api/runs/{runs[key]}/review-shutdown", headers=headers).status_code == 422
     assert client.patch(path + "/warning", json={"dismissed": True}, headers=headers).status_code == 200
-    before = client.get(path).json()
+    before = client.get(path, params={"project_id": "p1"}).json()
     assert queued_at > before["deadline_at"]
+    assert before["business"]["status"] == "needs_attention" and before["shutdown_reviewable"]
     other_path = "/api/runs/" + runs["other_project"]
     other_before = client.get(other_path).json()
 
@@ -423,10 +431,15 @@ def test_cancel_shutdown_review_queues_readback_once(console, monkeypatch):
     changes = {
         "state": "reconciling", "phase": "review_cancel_shutdown", "reason": "正在核对云端关机预约",
         "next_check": queued_at, "updated_at": queued_at,
+        "shutdown_reviewable": False,
+        "business": before["business"] | {
+            "status": "in_progress", "label": "正在核对预约", "observed_at": queued_at,
+            "detail": "正在读取原实例的当前关机状态和云端预约",
+        },
     }
     accepted = response.json()
     assert accepted == {key: value for key, value in (before | changes).items()
-                        if key not in {"operations", "audit", "warning_dismissed"}}
+                        if key not in {"operations", "audit"}}
     monkeypatch.setattr(TaskStore, "now", lambda self: queued_at + 5)
     replay = client.post(review_path, headers=headers)
     assert replay.status_code == 202 and replay.json() == accepted

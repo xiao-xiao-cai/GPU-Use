@@ -192,8 +192,8 @@ def test_pool_collector_isolates_catalog_errors_and_reuses_recent_refresh(tmp_pa
         ]
 
 
-def test_upgrade_removes_uncatalogued_pool_but_keeps_previously_listed_history(tmp_path, monkeypatch):
-    path = tmp_path / "pool-migration.sqlite3"
+def test_catalog_change_hides_unlisted_pools_and_keeps_observations(tmp_path, monkeypatch):
+    path = tmp_path / "pool.sqlite3"
     now = 1800
     monkeypatch.setattr(storage, "now", lambda: now)
     storage.initialize(path)
@@ -202,12 +202,12 @@ def test_upgrade_removes_uncatalogued_pool_but_keeps_previously_listed_history(t
                 "specs": [{"gpu": 4, "cpu": 16, "memory_gb": 64}]}
     retired = official | {"gpu_model": "4090"}
     with storage.connect(path) as conn:
-        availability.record_catalog(conn, [official, retired], now - 300)
         conn.execute("INSERT INTO snapshots VALUES ('catalog','',?,?,NULL)", (json.dumps([official]), now))
         availability.record_pool(conn, region, now, provider_updated_at=now, counts={
-            (zone, "5090", "exclusive"): 0, (zone, "5090", "spot"): 14, (zone, "4090", "exclusive"): 0,
+            (zone, "5090", "exclusive"): 0, (zone, "4090", "exclusive"): 0,
         })
-        assert conn.execute("SELECT COUNT(*) FROM availability_pool_items").fetchone()[0] == 3
+        assert len(availability.pool_inventory(conn, now)) == 2
+        availability.reconcile_pool_catalog(conn, availability.catalog_pools([official]))
     storage.initialize(path)
     with storage.connect(path) as conn:
         rows = conn.execute("SELECT gpu_model,pool,catalog_listed FROM availability_pool_items ORDER BY gpu_model")
@@ -224,7 +224,12 @@ def test_upgrade_removes_uncatalogued_pool_but_keeps_previously_listed_history(t
 
 
 WATCH = {"region": "cn-wlcb", "zone": "cn-wlcb-01", "gpu_model": "4090",
-         "gpu": 2, "cpu": 16, "memory_gb": 64, "charge_type": "Postpay"}
+         "gpu": 2, "cpu": 16, "memory_gb": 64, "charge_type": "Postpay", "instance_type": "uhost"}
+
+
+def watch_json(**compute):
+    spec = WATCH | compute
+    return json.dumps(spec | {"catalog_spec_id": watches.catalog_spec_id(spec)})
 
 
 def configure_watch_pool(monkeypatch, cloud):
@@ -245,7 +250,7 @@ def test_watch_shares_pool_refresh_and_unknown_keeps_instance_snapshot(tmp_path,
     monkeypatch.setattr(cloud, "gpu_inventory", inventory, raising=False)
     with storage.connect(collector.path) as conn:
         conn.executemany("INSERT INTO watches VALUES (?,?,?,?)", [
-            (wid, pid, wid, json.dumps(WATCH)) for wid, pid in
+            (wid, pid, wid, watch_json()) for wid, pid in
             (("watch1", PROJECT), ("watch2", PROJECT), ("watch3", "org-other"))
         ])
     collector.tick()
@@ -261,13 +266,13 @@ def test_watch_shares_pool_refresh_and_unknown_keeps_instance_snapshot(tmp_path,
     cloud.partial = True
     time[0] += 300
     with storage.connect(collector.path) as conn:
-        conn.execute("INSERT INTO refresh_requests VALUES ('instances',?,?)", (PROJECT, time[0]))
+        batch = refresh.submit(conn, "instances", PROJECT, [PROJECT])
     collector.tick()
     with storage.connect(collector.path) as conn:
         row = watches.list_project(conn, PROJECT, time[0], history=True)[0]
         assert row["available"] is None and row["state"] == "unknown"
         assert row["history"] == []
-        assert not conn.execute("SELECT 1 FROM stock_history").fetchone()
+        assert refresh.get(conn, batch)["state"] == "failed"
         instances = storage.snapshot(conn, "instances", PROJECT)
         assert [item["id"] for item in instances["data"]] == ["uhost-test"]
         assert instances["success_at"] == 1000 and instances["error"]
@@ -282,7 +287,7 @@ def test_watch_refresh_receipts_share_one_matrix_and_wait_for_post_request_resul
         conn.execute("INSERT INTO administrators VALUES (1,?,?)",
                      (body["username"], PasswordHash.recommended().hash(body["password"])))
         conn.executemany("INSERT INTO watches VALUES (?,?,?,?)", [
-            ("target", PROJECT, "目标", json.dumps(WATCH)), ("outside", "other", "其他项目", json.dumps(WATCH)),
+            ("target", PROJECT, "目标", watch_json()), ("outside", "other", "其他项目", watch_json()),
         ])
         login = client.post("/api/login", json=body)
         headers = {"x-csrf-token": login.json()["csrf_token"]}
@@ -295,7 +300,7 @@ def test_watch_refresh_receipts_share_one_matrix_and_wait_for_post_request_resul
             return "/api/refresh/" + response.json()["id"]
 
         conn.execute("INSERT INTO watches VALUES (?,?,?,?)", (
-            "second-sku", PROJECT, "双卡大内存", json.dumps(WATCH | {"cpu": 32, "memory_gb": 128}),
+            "second-sku", PROJECT, "双卡大内存", watch_json(cpu=32, memory_gb=128),
         ))
         monkeypatch.setattr(cloud, "gpu_inventory", lambda *args: GpuInventory(
             clock[0], {("cn-wlcb-01", "4090", "exclusive"): 12}, frozenset(),

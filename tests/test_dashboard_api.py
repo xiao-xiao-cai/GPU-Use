@@ -33,7 +33,8 @@ def seed_watch_catalog(conn, spec, now):
         "instance_type": "uhost", "status": "Normal", "specs": [{key: spec[key] for key in fields}],
     }
     conn.execute("INSERT INTO snapshots VALUES ('catalog','',?,?,NULL)", (json.dumps([listing]), now))
-    conn.execute("INSERT INTO watches VALUES ('watch-a','project-a','GPU',?)", (json.dumps(spec),))
+    saved = spec | {"instance_type": "uhost", "charge_type": "Postpay", "catalog_spec_id": watches.catalog_spec_id(spec)}
+    conn.execute("INSERT INTO watches VALUES ('watch-a','project-a','GPU',?)", (json.dumps(saved),))
     watches.sync_bindings(conn)
 
 
@@ -100,18 +101,16 @@ def test_catalog_watch_and_dashboard_distinguish_capacity_from_pool_counts(tmp_p
                 json.dumps([listing, listing | {"gpu_model": "A100"},
                             listing | {"gpu_model": "2080Ti", "specs": [{"gpu": 4, "cpu": 32, "memory_gb": 192}]}]), now,
             ))
-            observations.record_catalog(conn, [listing], now - 900)
-            observations.record_catalog(conn, [listing], now)
             observations.record_pool(
                 conn, parsed["region"], now, provider_updated_at=now - 5,
                 counts={(parsed["zone"], "5090", "exclusive"): 12, (parsed["zone"], "5090", "spot"): 0},
             )
             observations.reconcile_pool_catalog(conn, observations.catalog_pools(storage.snapshot(conn, "catalog")["data"]))
+            spec = parsed | {"gpu": 2, "cpu": 32, "memory_gb": 192, "instance_type": "uhost", "charge_type": "Postpay"}
             watch = {"id": "watch-a", "project_id": "project-a", "name": "双卡配置",
-                     "spec": json.dumps(parsed | {"gpu": 2, "cpu": 32, "memory_gb": 192})}
+                     "spec": json.dumps(spec | {"catalog_spec_id": watches.catalog_spec_id(spec)})}
             conn.execute("INSERT INTO watches VALUES (:id,:project_id,:name,:spec)", watch)
             watches.sync_bindings(conn)
-            observations.record_watch(conn, watch, True, now)
             scope = parsed["region"], parsed["zone"], parsed["gpu_model"], "uhost"
             conn.execute("INSERT INTO snapshots VALUES ('projects','',?,?,NULL)",
                          (json.dumps([{"id": "project-a"}]), now))
@@ -156,10 +155,9 @@ def test_catalog_watch_and_dashboard_distinguish_capacity_from_pool_counts(tmp_p
         assert mcp.pop("next_offset") is None and mcp == web
         assert [h["median_cards"] for h in web["detail"]["hours"] if h["median_cards"] is not None] == [12]
 
-        catalog_key = call_tool(mcp_client, token, "gpu_get_availability_trends", parsed | {"source": "catalog"})["items"][0]["key"]
-        legacy = call_tool(mcp_client, token, "gpu_get_availability_trends", {"source": "catalog", "key": catalog_key})["detail"]
-        assert legacy["item"]["known_count"] == legacy["item"]["available_count"] == 2
-        assert legacy["recommended"] == legacy["tight"] == []
+        assert client.get(path, params={"source": "catalog"}).status_code == 422
+        catalog_rows = call_tool(mcp_client, token, "gpu_list_inventory", parsed | {"source": "catalog"})["items"]
+        assert catalog_rows[0]["specs"][0]["catalog_spec_id"] == watches.catalog_spec_id(spec)
         watch_result = client.get(path, params={"source": "watch", "project_id": "project-a", "key": "watch-a"}).json()
         assert watch_result["detail"]["item"]["available"] is False
         assert watch_result["detail"]["item"]["remaining_cards"] == 12

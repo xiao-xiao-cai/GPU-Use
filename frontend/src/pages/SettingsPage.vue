@@ -26,10 +26,6 @@ watch([tab, () => props.routeQuery.get('section'), recoveryHeading], ([name, sec
     void nextTick(() => recoveryHeading.value?.focus())
   }
 }, { immediate: true, flush: 'post' })
-const compactViewport = window.matchMedia('(max-width: 767px)')
-const compact = ref(compactViewport.matches)
-const updateViewport = (event: MediaQueryListEvent) => { compact.value = event.matches }
-
 const activeFeishuApp = computed(() => {
   const feishu = props.settings?.feishu
   return feishu?.mode === 'app' ? feishu : null
@@ -106,6 +102,8 @@ const statusRows = computed(() => knownStatus.map(item => {
     : { label: '等待记录', type: 'info' } as const
   return { ...item, ...health, success_at: status?.success_at, error: status?.error }
 }))
+const statusIssues = computed(() => statusRows.value.filter(item => item.type !== 'success'))
+const healthyStatus = computed(() => statusRows.value.filter(item => item.type === 'success'))
 
 const numericRules = Object.fromEntries(numericFields.map(field => [field.id, [{
   required: true,
@@ -266,7 +264,6 @@ async function testChannel(source: 'form' | 'feishu') {
 }
 
 onMounted(() => {
-  compactViewport.addEventListener('change', updateViewport)
   emit('reload')
 })
 const timer = window.setInterval(() => {
@@ -276,7 +273,6 @@ const timer = window.setInterval(() => {
 }, 10_000)
 onScopeDispose(() => {
   window.clearInterval(timer)
-  compactViewport.removeEventListener('change', updateViewport)
   testRequest?.abort()
   saveRequest?.abort()
 })
@@ -284,26 +280,40 @@ onScopeDispose(() => {
 
 <template>
   <section class="settings-page" aria-labelledby="settings-title">
-    <h1 id="settings-title">设置与通知</h1>
-    <ElTabs v-model="tab" class="settings-tabs">
+    <header class="page-heading"><h1 id="settings-title">设置与通知</h1></header>
+    <ElTabs v-model="tab" class="settings-tabs" aria-label="设置视图">
       <ElTabPane label="后台状态" name="status">
         <ElSkeleton v-if="!settings" animated :rows="5" aria-label="正在读取后台状态" />
-        <ElDescriptions v-else class="settings-status" :column="1" :label-width="compact ? 100 : 170" border>
-          <ElDescriptionsItem v-for="item in statusRows" :key="item.key" :label="item.name">
-            <div class="settings-status-primary">
-              <ElTag :type="item.type" effect="light" size="small">{{ item.label }}</ElTag>
-              <span class="muted">最近成功 <span class="mono">{{ timeLabel(item.success_at) }}</span></span>
-            </div>
-            <p v-if="item.error" class="settings-status-error">{{ item.error }}</p>
-          </ElDescriptionsItem>
-        </ElDescriptions>
+        <div v-else class="settings-panel">
+          <section v-if="statusIssues.length" aria-labelledby="settings-status-heading">
+            <h2 id="settings-status-heading">异常与待同步</h2>
+            <ul class="row-list">
+              <li v-for="item in statusIssues" :key="item.key">
+                <div class="data-toolbar settings-status-primary">
+                  <strong>{{ item.name }}</strong>
+                  <ElTag :type="item.type" effect="light" size="small">{{ item.label }}</ElTag>
+                  <span v-if="item.success_at" class="status-line">最近成功 {{ timeLabel(item.success_at) }}</span>
+                </div>
+                <p v-if="item.error" class="settings-status-error">{{ item.error }}</p>
+              </li>
+            </ul>
+          </section>
+          <details v-if="healthyStatus.length" class="disclosure">
+            <summary>正常服务与采集（{{ healthyStatus.length }}）</summary>
+            <dl class="settings-status-list">
+              <div v-for="item in healthyStatus" :key="item.key">
+                <dt>{{ item.name }}</dt><dd class="status-line">{{ timeLabel(item.success_at) }}</dd>
+              </div>
+            </dl>
+          </details>
+        </div>
         <section v-if="settings" class="settings-panel recovery-panel" aria-labelledby="recovery-heading">
           <h2 id="recovery-heading" ref="recoveryHeading" tabindex="-1">备份恢复核对</h2>
           <p v-if="settings.restore_gate" role="status">正在核对恢复后的云端状态，云端写操作已暂停。</p>
-          <p v-else class="muted">{{ lastRecovery?.reviewed_at ? '已核对 · ' + timeLabel(lastRecovery.reviewed_at) : '当前没有待核对的恢复。' }}</p>
-          <p v-if="lastRecovery">备份 {{ timeLabel(lastRecovery.backup_at) }} · 恢复 {{ timeLabel(lastRecovery.restored_at) }}</p>
-          <details :open="recoveryOpen" @toggle="recoveryOpen = ($event.target as HTMLDetailsElement).open">
+          <p v-else-if="lastRecovery?.reviewed_at" class="status-line">已核对 · {{ timeLabel(lastRecovery.reviewed_at) }}</p>
+          <details class="disclosure" :open="recoveryOpen" @toggle="recoveryOpen = ($event.target as HTMLDetailsElement).open">
             <summary>恢复核对流程</summary>
+            <p v-if="lastRecovery" class="status-line">备份 {{ timeLabel(lastRecovery.backup_at) }} · 恢复 {{ timeLabel(lastRecovery.restored_at) }}</p>
             <ol>
               <li>按恢复命令输出的时间范围核对云端实例、运行备注、平台订单和预约，同时盘点已释放的实例。</li>
               <li>暂停有疑问的任务。在宿主机记入已核实且尚未计数的补充采购次数。<br>
@@ -352,7 +362,7 @@ onScopeDispose(() => {
               </ElSelect>
             </ElFormItem>
             <div v-if="form.idle_schedule.mode === 'scheduled'" class="idle-schedule">
-              <p class="muted">结束早于开始时，延续到次日。开窗时已达到空闲阈值的实例会在下一次有效采样后提醒。</p>
+              <p class="status-line">结束早于开始时，延续到次日。已达到空闲阈值的实例在开窗后的下一次有效采样提醒。</p>
               <div v-for="(window, index) in form.idle_schedule.windows" :key="index" class="idle-window">
                 <ElFormItem :label="'时段 ' + (index + 1) + ' · 星期'">
                   <ElSelect v-model="window.weekday" :disabled="pending">
@@ -408,8 +418,10 @@ onScopeDispose(() => {
             </ElFormItem>
           </fieldset>
           <ElAlert v-if="formError" title="保存设置失败" :description="formError" type="error" show-icon :closable="false" />
-          <ElAlert v-else-if="saved && !dirty" title="设置已保存。" type="success" show-icon :closable="false" />
-          <ElButton native-type="submit" type="primary" :loading="pending" :disabled="!dirty">保存设置</ElButton>
+          <div class="section-actions">
+            <ElButton native-type="submit" type="primary" :loading="pending" :disabled="!dirty">保存设置</ElButton>
+            <span v-if="saved && !dirty" class="status-line" role="status">已保存</span>
+          </div>
         </ElForm>
       </ElTabPane>
 
@@ -417,25 +429,20 @@ onScopeDispose(() => {
         <ElSkeleton v-if="!settings" animated :rows="4" aria-label="正在读取飞书规则" />
         <div v-else class="settings-notifications">
           <section class="settings-panel" aria-labelledby="feishu-target-heading">
-            <div class="feishu-actions">
+            <div class="section-heading">
               <h2 id="feishu-target-heading">飞书接收设置</h2>
-              <ElTag :type="channelEnabled('feishu') ? 'success' : 'info'" size="small">
-                {{ channelEnabled('feishu') ? '已配置' : '未配置' }}
-              </ElTag>
+              <ElTag v-if="!channelEnabled('feishu')" type="info" size="small">未配置</ElTag>
             </div>
             <p v-if="channelEnabled('feishu')" class="settings-feishu-target">
-              {{ channelLabels.feishu }} ·
-              {{ activeFeishuApp ? feishuRecipientLabel + ' ' + activeFeishuApp.receive_id : 'Webhook 对应的飞书群' }}
+              {{ activeFeishuApp ? feishuRecipientLabel + ' ' + activeFeishuApp.receive_id : '群自定义机器人' }}
             </p>
-            <p v-else class="muted settings-feishu-target">配置接收会话后即可接收飞书通知。</p>
-            <div class="feishu-actions">
-              <ElButton :disabled="testing" @click="configureFeishu">配置飞书</ElButton>
-              <ElButton :loading="testing" :disabled="testing || !channelEnabled('feishu')"
+            <div class="section-actions">
+              <ElButton :type="channelEnabled('feishu') ? 'default' : 'primary'" :disabled="testing" @click="configureFeishu">配置飞书</ElButton>
+              <ElButton v-if="channelEnabled('feishu')" :loading="testing" :disabled="testing"
                 @click="testChannel('feishu')">发送测试消息</ElButton>
-              <a href="#settings?tab=deliveries" @click="deliveryTestEventId = ''">查看投递记录</a>
+              <a v-if="channelEnabled('feishu')" href="#settings?tab=deliveries" @click="deliveryTestEventId = ''">查看投递记录</a>
+              <span v-if="feishuSaved" class="status-line" role="status">已保存</span>
             </div>
-            <ElAlert v-if="feishuSaved" title="飞书配置已保存" description="可发送测试消息确认是否送达。"
-              type="success" show-icon :closable="false" />
             <ElAlert v-if="testError" title="发送测试消息失败" :description="testError" type="error" show-icon :closable="false" />
           </section>
           <section class="settings-panel">
@@ -459,23 +466,15 @@ onScopeDispose(() => {
       <ElTabPane label="投递记录" name="deliveries" lazy>
         <div class="settings-notifications">
           <section class="settings-panel" aria-labelledby="notification-channels">
-            <h2 id="notification-channels">通知渠道</h2>
-            <ul class="settings-channels">
-              <li v-for="(label, id) in channelLabels" :key="id">
-                <span>{{ label }}</span>
-                <ElTag :type="channelEnabled(id) ? 'success' : 'info'" size="small">
-                  {{ channelEnabled(id) ? (id === 'feishu' ? '已配置' : '可用') : settings ? '未配置' : '读取中' }}
-                </ElTag>
-                <ElButton v-if="id === 'feishu'" link type="primary" :disabled="!settings || testing"
-                  @click="configureFeishu">配置飞书</ElButton>
-              </li>
-            </ul>
-            <ElAlert v-if="feishuSaved" title="飞书配置已保存" description="可以发送测试消息，并在下方查看投递结果。"
-              type="success" show-icon :closable="false" />
+            <div class="section-heading">
+              <h2 id="notification-channels">测试投递</h2>
+              <ElButton link type="primary" :disabled="!settings || testing" @click="configureFeishu">配置飞书</ElButton>
+            </div>
             <ElForm ref="testForm" class="settings-test" :model="testDraft" label-position="top" novalidate @submit.prevent="testChannel('form')">
               <ElFormItem label="测试渠道" prop="channel">
                 <ElSelect v-model="testDraft.channel" :disabled="testing">
-                  <ElOption v-for="(label, id) in channelLabels" :key="id" :value="id" :label="label" :disabled="!channelEnabled(id)" />
+                  <ElOption v-for="(label, id) in channelLabels" :key="id" :value="id"
+                    :label="!channelEnabled(id) && settings ? label + '（未配置）' : label" :disabled="!channelEnabled(id)" />
                 </ElSelect>
               </ElFormItem>
               <ElFormItem v-if="testDraft.channel === 'email'" label="收件地址" prop="recipient" :rules="emailRules">
@@ -484,6 +483,7 @@ onScopeDispose(() => {
               <ElButton type="primary" native-type="submit" :loading="testing"
                 :disabled="testing || !channelEnabled(testDraft.channel)">发送测试消息</ElButton>
             </ElForm>
+            <p v-if="feishuSaved" class="status-line" role="status">飞书配置已保存</p>
             <p v-if="testDraft.channel === 'feishu' && activeFeishuApp" class="settings-feishu-target muted">
               测试消息将发送至 {{ activeFeishuApp.receive_id }}。
             </p>
@@ -497,8 +497,7 @@ onScopeDispose(() => {
         <McpSettingsPanel v-if="tab === 'mcp'" />
       </ElTabPane>
     </ElTabs>
-    <FeishuSettingsDialog v-if="settings" v-model="feishuOpen" :config="settings.feishu ?? null"
-      :legacy="settings.channels.feishu && !settings.feishu" @saved="savedFeishu" />
+    <FeishuSettingsDialog v-if="settings" v-model="feishuOpen" :config="settings.feishu" @saved="savedFeishu" />
   </section>
 </template>
 
@@ -507,9 +506,11 @@ onScopeDispose(() => {
 .recovery-panel { margin-top: 16px; overflow-wrap: anywhere; }
 .recovery-panel li + li { margin-top: 10px; }
 .settings-tabs { min-width: 0; }
-.settings-status { background: var(--panel); }
-.settings-status-primary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.settings-status-primary { justify-content: flex-start; }
 .settings-status-error { margin-top: 4px; color: var(--danger); overflow-wrap: anywhere; }
+.settings-status-list { margin: 0; display: grid; gap: 8px; }
+.settings-status-list > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; }
+.settings-status-list dd { margin: 0; }
 .settings-panel {
   display: grid;
   gap: 16px;
@@ -524,10 +525,7 @@ onScopeDispose(() => {
 .settings-form fieldset { min-width: 0; margin: 0; padding: 8px 12px 0; border: 1px solid var(--line); border-radius: 6px; }
 .settings-form legend { padding-inline: 4px; color: var(--ink); }
 .settings-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 4px 16px; }
-.settings-form > :deep(.el-button) { justify-self: start; }
 .settings-notifications { display: grid; gap: 16px; }
-.settings-channels { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 0; padding: 0; list-style: none; }
-.settings-channels li { display: flex; align-items: center; gap: 8px; }
 .settings-feishu-target { margin: 0; overflow-wrap: anywhere; }
 .feishu-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .feishu-actions > :deep(.el-button + .el-button) { margin-left: 0; }

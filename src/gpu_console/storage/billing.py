@@ -11,6 +11,7 @@ from gpu_console.domain.billing import CATEGORIES, SERVICE_ORDERS, Amounts, Basi
 from gpu_console.storage.dashboard_usage import PERIOD_DAYS, UsageRange, _local_date, _midnight
 
 SYNC_WINDOW = (5 * 3600, 6 * 3600)
+DAILY_SYNC_CYCLES = 2
 SYNC_INTERRUPTED = "账单同步未完成"
 ZERO: Amounts = (0, 0, 0, 0)
 
@@ -56,7 +57,7 @@ def next_sync(conn: Connection, projects: list[dict], now: int) -> tuple[dict, s
                 due.append((index, 0, project["id"], project, cycle))
                 continue
             synced, attempted = record["synced_at"], record["attempted_at"]
-            if attempted < midnight and (index < 2 or record["error"] or synced is None or synced < restore):
+            if attempted < midnight and (index < DAILY_SYNC_CYCLES or record["error"] or synced is None or synced < restore):
                 due.append((index, attempted, project["id"], project, cycle))
     if not due:
         return None

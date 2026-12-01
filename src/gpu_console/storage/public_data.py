@@ -6,7 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
-from sqlite3 import Connection
+from sqlite3 import Connection, Row
 
 from gpu_console import storage
 from gpu_console.domain.billing import CATEGORIES, cycles
@@ -92,20 +92,26 @@ def instances(conn: Connection, projects: dict[str, dict], archived: bool) -> tu
     return sorted(items, key=lambda item: (item["project_id"], item["instance_id"])), snapshots
 
 
-def instance(conn: Connection, project_id: str, instance_id: str) -> dict:
+def _instance_record(conn: Connection, project_id: str, instance_id: str) -> tuple[dict, int | None]:
     if history := instance_history.get(conn, project_id, instance_id):
-        return _instance(history, project_id, history["archived_at"], False)
+        return history, history["archived_at"]
     snapshot = storage.snapshot(conn, "instances", project_id)
     for row in snapshot["data"]:
         if row["id"] == instance_id and _active(row, project_id):
-            current = any(item["id"] == project_id for item in storage.snapshot(conn, "projects")["data"])
-            return _instance(row, project_id, snapshot["success_at"], current)
+            return row, snapshot["success_at"]
     exists = conn.execute("SELECT 1 FROM (" + " UNION ALL ".join(
         f"SELECT 1 FROM {table} WHERE project_id=? AND instance_id=?" for table in _INSTANCE_SOURCES
     ) + ") LIMIT 1", (project_id, instance_id) * len(_INSTANCE_SOURCES)).fetchone()
     if exists:
-        return _instance({"id": instance_id}, project_id, None, False)
+        return {"id": instance_id}, None
     raise KeyError("找不到该项目下的实例")
+
+
+def instance(conn: Connection, project_id: str, instance_id: str) -> dict:
+    row, observed_at = _instance_record(conn, project_id, instance_id)
+    current = ("archive_status" not in row and observed_at is not None
+               and any(item["id"] == project_id for item in storage.snapshot(conn, "projects")["data"]))
+    return _instance(row, project_id, observed_at, current)
 
 
 def _usage_evidence(conn: Connection, scope: Scope, start: int | None, end_day: int) -> dict:
@@ -140,34 +146,67 @@ def _usage_evidence(conn: Connection, scope: Scope, start: int | None, end_day: 
     return evidence
 
 
+@dataclass(frozen=True)
+class InstanceLifetime:
+    created_at: int | None
+    end_at: int | None
+    complete: bool
+
+    def expected_seconds(self, row: Row | None, day: int | None, now: int) -> int:
+        start = day if day is not None else self.created_at
+        if start is None:
+            start = row["first_day"] if row else None
+        if start is None:
+            return 0
+        if self.created_at is not None:
+            start = max(start, self.created_at)
+        end = self.end_at if self.end_at is not None else row["last_day"] + 86400 if row else start
+        if day is not None:
+            end = min(end, day + 86400)
+        return max(0, min(end, now) - start)
+
+
+def _instance_lifetime(conn: Connection, scope: Scope, selected: dict[str, dict], now: int) -> InstanceLifetime:
+    assert scope.project_id is not None and scope.instance_id is not None
+    row, observed_at = _instance_record(conn, scope.project_id, scope.instance_id)
+    archived_at = row.get("archived_at")
+    current = archived_at is None and observed_at is not None and selected[scope.project_id]["current"]
+    end = now if current else observed_at
+    created_at = row.get("create_time")
+    if type(created_at) is not int or not 0 < created_at <= (observed_at or now):
+        created_at = None
+    return InstanceLifetime(created_at, end, created_at is not None and (current or archived_at is not None))
+
+
+def _project_expected(project: dict, row: Row | None, recorded_at: int | None, day: int | None, now: int) -> int:
+    if day is not None:
+        return min(day + 86400, now) - day if project["current"] or row else 0
+    start = recorded_at if recorded_at is not None else row["first_day"] if row else None
+    if start is None:
+        return 0
+    end = now if project["current"] else min(row["last_day"] + 86400, now) if row else start
+    return max(0, end - start)
+
+
 def usage(conn: Connection, scope: Scope, selected: dict[str, dict], now: int, days: list[int]) -> dict:
     today = _midnight(_local_date(now))
     evidence = _usage_evidence(conn, scope, days[0] if days else None, today)
-    progress = dict(conn.execute("SELECT project_id,first_at FROM dashboard_usage_progress"))
+    lifetime = _instance_lifetime(conn, scope, selected, now) if scope.instance_id is not None else None
+    progress = {} if lifetime else dict(conn.execute("SELECT project_id,first_at FROM dashboard_usage_progress"))
     result = {}
     for day in days or [None]:
         rows = evidence[day]
         occupied = sum(row["gpu_seconds"] for row in rows.values())
         weighted = sum(row["weighted"] for row in rows.values())
         covered = sum(row["covered"] for row in rows.values())
-        expected = 0
-        for pid, project in selected.items():
-            row = rows.get(pid)
-            if day is not None:
-                first = day if project["current"] or row else None
-            else:
-                first = row["first_day"] if row else None
-                if scope.instance_id is None and progress.get(pid) is not None:
-                    first = progress[pid]
-            if first is None:
-                continue
-            if day is not None or project["current"]:
-                end = min(day + 86400, now) if day is not None else now
-            else:
-                end = min(row["last_day"] + 86400, now) if row else first
-            expected += max(0, end - first)
+        if lifetime:
+            expected = lifetime.expected_seconds(rows.get(scope.project_id), day, now)
+            complete = lifetime.complete and 0 < expected == covered
+        else:
+            expected = sum(_project_expected(project, rows.get(pid), progress.get(pid), day, now)
+                           for pid, project in selected.items())
+            complete = expected and covered >= expected and all(pid in rows or not p["current"] for pid, p in selected.items())
         known = bool(occupied or covered)
-        complete = expected and covered >= expected and all(pid in rows or not project["current"] for pid, project in selected.items())
         first_day = min((row["first_day"] for row in rows.values()), default=None)
         last_day = max((row["last_day"] for row in rows.values()), default=None)
         result[day] = {
@@ -209,6 +248,13 @@ def payments(conn: Connection, scope: Scope, selected: dict[str, dict], now: int
     for row in conn.execute("SELECT * FROM billing_sync WHERE 1=1" + project_filter, project_args):
         syncs[row["project_id"]][row["cycle"]] = row
     restore = billing.restored_at(conn)
+    today = _local_date(now)
+    sync_start, sync_end = billing.SYNC_WINDOW
+    midnight = _midnight(today)
+    last_window = today if now >= midnight + sync_end else today - timedelta(days=1)
+    fresh_since = _midnight(last_window) + sync_start
+    history = cycles(today)
+    daily_cycles = set(history[:billing.DAILY_SYNC_CYCLES])
     result = {}
     for date in dates or [None]:
         selected_amounts = amounts[date]
@@ -220,16 +266,23 @@ def payments(conn: Connection, scope: Scope, selected: dict[str, dict], now: int
             if date is not None:
                 expected = [date[:7]] if project["current"] or date[:7] in records else []
             else:
-                expected = set(records) | (set(cycles(_local_date(now))) if project["current"] else set())
-            relevant.extend(records[cycle] for cycle in expected if cycle in records and records[cycle]["synced_at"] is not None)
-            missing += sum(cycle not in records or records[cycle]["synced_at"] is None
-                           or records[cycle]["synced_at"] < restore or bool(records[cycle]["error"]) for cycle in expected)
+                expected = set(records) | (set(history) if project["current"] else set())
+            for cycle in expected:
+                record = records.get(cycle)
+                if record is None or record["synced_at"] is None:
+                    missing += 1
+                    continue
+                relevant.append(record)
+                cutoff = max(restore, fresh_since) if project["current"] and cycle in daily_cycles else restore
+                if record["synced_at"] < cutoff or record["error"]:
+                    missing += 1
         known = [row["cents"] for row in selected_amounts.values() if row["cents"] is not None]
-        total = sum(known) if known or (relevant and not reviews and not undated) else None
+        zero_confirmed = bool(relevant) and not missing and not undated
+        total = sum(known) if known or (zero_confirmed and not reviews) else None
         result[date] = {
             "cash_paid_cny": _cash(total),
             "cash_paid_by_category_cny": {category: _cash(selected_amounts[category]["cents"]
-                                           if category in selected_amounts else 0 if relevant and not undated else None)
+                                           if category in selected_amounts else 0 if zero_confirmed else None)
                                           for category in CATEGORIES},
             "earliest_synced_cycle": min((row["cycle"] for row in relevant), default=None),
             "last_synced_at": max((row["synced_at"] for row in relevant), default=None),
@@ -264,34 +317,37 @@ def today_estimate(conn: Connection, scope: Scope, selected: dict[str, dict], no
 
 
 def metrics(conn: Connection, project_id: str, instance_id: str, metric: str | None, running: bool,
-            now: int, since: int, until: int, limit: int, offset: int) -> dict:
+            now: int, since: int, until: int, limit: int, after: tuple[int, int] | None) -> dict:
     settings = storage.get_settings(conn)
     available_from = now - min(settings["retention_days"], RETENTION_DAYS) * 86400
     start = max(since, available_from)
     condition = "project_id=? AND instance_id=? AND value BETWEEN 0 AND 100"
     selected = [METRICS[metric]] if metric is not None else list(METRICS.values())
     condition += " AND metric IN (" + ",".join("?" for _ in selected) + ")"
-    args = (project_id, instance_id, *selected)
-    latest = conn.execute(f"SELECT MAX(sampled_at) FROM metrics WHERE {condition} AND sampled_at>=? AND sampled_at<=?",
-                          (*args, available_from, now)).fetchone()[0]
     condition += " AND sampled_at>=? AND sampled_at<=?"
-    window_args = (*args, start, until)
-    rows = list(conn.execute(f"""SELECT metric,label,sampled_at,value FROM metrics WHERE {condition}
-                                ORDER BY sampled_at DESC,metric,label LIMIT ? OFFSET ?""",
-                             (*window_args, limit + 1, offset)))
+    args = (project_id, instance_id, *selected, start, until)
+    latest = conn.execute(f"SELECT MAX(sampled_at) FROM metrics WHERE {condition}", args).fetchone()[0]
+    if after is not None:
+        condition += " AND (sampled_at,rowid)<(?,?)"
+        args += after
+    rows = list(conn.execute(f"""SELECT rowid,metric,label,sampled_at,value FROM metrics WHERE {condition}
+                                ORDER BY sampled_at DESC,rowid DESC LIMIT ?""", (*args, limit + 1)))
     snapshot = storage.snapshot(conn, "metrics", project_id)
     max_age = 2 * settings["collection_seconds"]
-    state = source_status(snapshot, now, max_age)
-    if latest is not None and (state != "ready" or (running and now - latest > max_age)):
-        state = "partial"
-    elif latest is None:
+    recent = until >= now - max_age
+    if latest is None:
         state = "pending"
+    elif start > since or (recent and (source_status(snapshot, now, max_age) != "ready"
+                                        or (running and until - latest > max_age))):
+        state = "partial"
+    else:
+        state = "ready"
     return {
         "items": [{"metric": _METRIC_NAMES[row["metric"]], "sampled_at": row["sampled_at"],
                    "value": row["value"], "unit": "percent",
                    "series_id": hashlib.sha256(json.dumps((project_id, instance_id, row["label"])).encode()).hexdigest()[:24]
                    if row["label"] else "host"} for row in rows[:limit]],
-        "next_offset": offset + limit if len(rows) > limit else None,
+        "next_position": (rows[limit - 1]["sampled_at"], rows[limit - 1]["rowid"]) if len(rows) > limit else None,
         "since": min(start, until), "until": until, "available_from": available_from, "last_sample_at": latest,
         "last_synced_at": snapshot["success_at"], "status": state,
     }

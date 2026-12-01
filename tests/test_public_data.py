@@ -12,7 +12,7 @@ from gpu_console.api import create_app
 from gpu_console.api.auth import COOKIE, digest
 from gpu_console.application.task_config import SHANGHAI
 from gpu_console.config import Config
-from gpu_console.domain.billing import Order
+from gpu_console.domain.billing import Order, cycles
 from gpu_console.mcp import auth as mcp_auth
 from gpu_console.storage import billing, dashboard_usage, instance_history, maintenance, migration, public_keys
 
@@ -76,6 +76,9 @@ def test_credentials_are_independent_revocable_and_read_only(console):
     assert len(schema["paths"]) == 6
     assert all(path.startswith(BASE + "/") and set(methods) == {"get"} for path, methods in schema["paths"].items())
     assert schema["paths"][BASE + "/summary"]["get"]["security"] == [{"DataAPIKey": []}]
+    metric_params = schema["paths"][BASE + "/instances/{instance_id}/metrics"]["get"]["parameters"]
+    assert {param["name"] for param in metric_params} == {"instance_id", "project_id", "metric", "since", "until", "limit", "cursor"}
+    assert "next_cursor" in schema["components"]["schemas"]["MetricPage"]["properties"]
     assert first["token"] not in web.get(KEYS).text and "token_hash" not in web.get(KEYS).text
     with storage.connect(db, read_only=True) as conn, pytest.raises(OperationalError, match="readonly"):
         conn.execute("DELETE FROM public_api_keys")
@@ -172,13 +175,145 @@ def test_aggregates_from_the_ledger_and_returns_only_allowed_metadata(console):
                         params={"project_id": "a", "since": NOW - 31 * 86400}).status_code == 422
     first = read("/instances/train/metrics", project_id="a", metric="gpu_utilization", limit=1, since=NOW - 3 * 86400)
     assert first["status"] == "partial" and first["since"] == NOW - 2 * 86400
-    assert first["last_sample_at"] == NOW - 10 and first["next_offset"] == 1
+    assert first["last_sample_at"] == NOW - 10 and first["next_cursor"]
     assert first["items"][0]["value"] == 0
-    second = read("/instances/train/metrics", project_id="a", metric="gpu_utilization", offset=1)
+    second = read("/instances/train/metrics", project_id="a", metric="gpu_utilization", cursor=first["next_cursor"])
     assert second["items"][0]["series_id"] == first["items"][0]["series_id"]
-    assert second["items"][0]["value"] == 72 and second["next_offset"] is None
+    assert second["items"][0]["value"] == 72 and second["next_cursor"] is None
     assert len(read("/instances/train/metrics", project_id="a")["items"]) == 3
     assert read("/instances/train/metrics", project_id="a", since=NOW - 5 * 86400, until=NOW - 3 * 86400)["items"] == []
+
+
+def test_billing_only_confirms_zero_after_all_required_snapshots_are_fresh(console):
+    web, external, db, clock = console
+    headers = authorization(issue(web)["token"])
+    window_start, window_end = billing.SYNC_WINDOW
+    yesterday_sync = DAY + window_start
+    next_midnight = DAY + 86400
+    clock[0] = next_midnight + window_end - 1
+    history = cycles(dashboard_usage._local_date(clock[0]))
+    with storage.connect(db) as conn, storage.transaction(conn):
+        snapshot(conn, "projects", "", [{"id": "a"}, {"id": "b"}])
+        conn.executemany("INSERT INTO billing_sync VALUES (?,?,?,?,NULL)", [
+            (pid, cycle, yesterday_sync, yesterday_sync) for pid in ("a", "b") for cycle in history
+            if (pid, cycle) != ("b", history[0])
+        ])
+
+    def read(path, **params):
+        return external.get(BASE + path, params=params, headers=headers).json()
+
+    incomplete = read("/summary")["payments"]
+    assert incomplete["status"] == "partial" and incomplete["missing_project_cycles"] == 1
+    assert incomplete["cash_paid_cny"] is None
+    assert all(value is None for value in incomplete["cash_paid_by_category_cny"].values())
+    assert read("/daily", range="today")["days"][0]["payments"]["cash_paid_cny"] is None
+    with storage.connect(db) as conn, storage.transaction(conn):
+        billing.publish(conn, "b", history[0], yesterday_sync, yesterday_sync, None, [], [])
+    before_close = read("/summary")["payments"]
+    assert before_close["status"] == "ready" and before_close["cash_paid_cny"] == "0.00"
+
+    clock[0] += 1
+    stale = read("/summary")["payments"]
+    assert stale["status"] == "partial" and stale["missing_project_cycles"] == 4
+    assert stale["cash_paid_cny"] is None and stale["last_synced_at"] == yesterday_sync
+    charges = (175, 175, 0, 0)
+    order = Order("verified-a", "a", "fixture-paid", "OT_POSTPAID_PAYMENT", "gpu", "uhost", None, "Postpay",
+                  next_midnight + 30, None, None, charges)
+    synced_at = next_midnight + window_start
+    with storage.connect(db) as conn, storage.transaction(conn):
+        billing.publish(conn, "a", history[0], synced_at, synced_at, "verified-a", ["a"], [(order, "compute", "gpu")])
+    partly_recovered = read("/summary")["payments"]
+    assert partly_recovered["status"] == "partial" and partly_recovered["cash_paid_cny"] == "1.75"
+    assert partly_recovered["cash_paid_by_category_cny"]["compute"] == "1.75"
+    assert partly_recovered["cash_paid_by_category_cny"]["storage"] is None
+    with storage.connect(db) as conn, storage.transaction(conn):
+        billing.publish(conn, "a", history[1], synced_at, synced_at, "verified-a", ["a"], [])
+        for cycle in history[:2]:
+            billing.publish(conn, "b", cycle, synced_at, synced_at, None, [], [])
+    recovered = read("/summary")["payments"]
+    assert recovered["status"] == "ready" and recovered["missing_project_cycles"] == 0
+    assert recovered["cash_paid_cny"] == "1.75" and recovered["cash_paid_by_category_cny"]["storage"] == "0.00"
+    assert read("/daily", range="today")["days"][0]["payments"]["status"] == "ready"
+
+
+def test_instance_usage_expected_seconds_stops_at_archival_and_clips_each_day(console):
+    web, external, db, clock = console
+    headers = authorization(issue(web)["token"])
+    first, last = DAY - 60, DAY + 60
+    archived = {"id": "closed", "project_id": "a", "state": "Stopped", "gpu": 2, "create_time": first}
+    unknown = {"id": "uncertain", "project_id": "a", "state": "Stopped", "gpu": 1}
+    current = {"id": "new", "project_id": "a", "state": "Stopped", "gpu": 1, "create_time": DAY + 600}
+    with storage.connect(db) as conn, storage.transaction(conn):
+        snapshot(conn, "projects", "", [{"id": "a"}])
+        snapshot(conn, "instances", "a", [current])
+        for at in (first, last):
+            dashboard_usage.observe(conn, "a", [archived, unknown], {}, at, 60)
+        for row in (archived, unknown):
+            instance_history.save(conn, row, "released", last)
+
+    def read(instance_id, path="/summary", **params):
+        result = external.get(BASE + path, params={"project_id": "a", "instance_id": instance_id, **params}, headers=headers)
+        assert result.status_code == 200
+        return result.json()
+
+    original = read("closed")["usage"]
+    assert original["covered_seconds"] == original["expected_seconds"] == 120
+    assert original["gpu_hours"] == 0 and original["status"] == "ready"
+    clock[0] += 86400
+    assert read("closed")["usage"] == original
+    days = [day["usage"] for day in read("closed", "/daily", range="7d")["days"]]
+    assert [day["expected_seconds"] for day in days[-3:]] == [60, 60, 0]
+    assert [day["gpu_hours"] for day in days[-3:]] == [0, 0, None]
+    assert read("uncertain")["usage"]["status"] == "partial"
+    assert read("new")["usage"]["expected_seconds"] == clock[0] - current["create_time"]
+    assert read("new")["usage"]["status"] == "pending"
+    assert external.get(BASE + "/summary", params={"project_id": "a", "instance_id": "absent"}, headers=headers).status_code == 404
+
+
+def test_metric_status_uses_requested_window_and_cursor_survives_late_samples(console):
+    web, external, db, clock = console
+    headers = authorization(issue(web)["token"])
+    path = BASE + "/instances/train/metrics"
+    selected_metric = "gpu_utilization"
+    active = {"id": "train", "project_id": "a", "state": "Running", "gpu": 2}
+    with storage.connect(db) as conn, storage.transaction(conn):
+        snapshot(conn, "projects", "", [{"id": "a"}])
+        snapshot(conn, "instances", "a", [active])
+        snapshot(conn, "metrics", "a", [])
+        storage.set_settings(conn, {"retention_days": 2})
+        conn.executemany("INSERT INTO metrics VALUES ('a','train','cloudwatch_gpu_util',?,?,?)", [
+            ("card-a", NOW - 10, 10), ("card-b", NOW - 10, 20), ("card-a", NOW - 40, 40),
+        ])
+
+    def read(**params):
+        result = external.get(path, params={"project_id": "a", "metric": selected_metric, **params}, headers=headers)
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    empty = read(since=DAY, until=DAY + 120)
+    assert empty["status"] == "pending" and not empty["items"] and empty["last_sample_at"] is None
+    clipped = read(since=NOW - 3 * 86400)
+    assert clipped["status"] == "partial" and clipped["since"] == NOW - 2 * 86400
+
+    first = read(limit=1)
+    assert first["status"] == "ready" and first["items"][0]["value"] == 20
+    with storage.connect(db) as conn, storage.transaction(conn):
+        conn.executemany("INSERT INTO metrics VALUES ('a','train','cloudwatch_gpu_util',?,?,?)", [
+            ("card-a", NOW - 5, 5), ("card-c", NOW - 10, 30),
+        ])
+    clock[0] += 1
+    second = read(limit=1, cursor=first["next_cursor"])
+    third = read(limit=1, cursor=second["next_cursor"])
+    assert [page["items"][0]["value"] for page in (first, second, third)] == [20, 10, 40]
+    assert second["items"][0]["sampled_at"] == first["items"][0]["sampled_at"]
+    assert second["items"][0]["series_id"] != first["items"][0]["series_id"]
+    assert third["next_cursor"] is None and third["status"] == "ready"
+    assert third["since"] == first["since"] and third["until"] == first["until"] == NOW
+    assert third["last_sample_at"] == NOW - 5
+    assert [item["value"] for item in read()["items"]] == [5, 30, 20, 10, 40]
+    for params in ({"cursor": first["next_cursor"], "until": NOW - 1},
+                   {"cursor": first["next_cursor"], "metric": "cpu_utilization"}, {"cursor": "invalid"}, {"offset": 1}):
+        assert external.get(path, params={"project_id": "a", **params}, headers=headers).status_code == 422
 
 
 def test_archive_keeps_cumulative_and_zero_evidence_atomically(console):

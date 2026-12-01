@@ -1,5 +1,7 @@
 """Versioned, read-only HTTP API and its separate administrator Key routes."""
 
+import hashlib
+import json
 from collections.abc import Iterator
 from functools import cache
 from sqlite3 import Connection, OperationalError
@@ -34,6 +36,7 @@ Id = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 KeyId = Annotated[str, Path(pattern=public_keys.KEY_ID_PATTERN)]
 State = Literal["ready", "partial", "pending"]
 Metric = Literal["gpu_utilization", "gpu_memory_utilization", "cpu_utilization", "memory_utilization"]
+MAX_SQLITE_INTEGER = 2**63 - 1
 
 
 def authorized_read(
@@ -100,10 +103,32 @@ class InstanceQuery(BaseModel):
 
 class MetricQuery(InstanceQuery):
     metric: Metric | None = None
-    since: int | None = Field(default=None, ge=0, le=2**63 - 1, description="Unix seconds, inclusive")
-    until: int | None = Field(default=None, ge=0, le=2**63 - 1, description="Unix seconds, inclusive")
+    since: int | None = Field(default=None, ge=0, le=MAX_SQLITE_INTEGER, description="Unix seconds, inclusive")
+    until: int | None = Field(default=None, ge=0, le=MAX_SQLITE_INTEGER, description="Unix seconds, inclusive")
     limit: int = Field(default=100, ge=1, le=1000)
-    offset: int = Field(default=0, ge=0, le=2**31 - 1)
+    cursor: str | None = Field(default=None, max_length=104, pattern=r"^(?:[0-9]{1,19}\.){4}[0-9a-f]{24}$",
+                               description="next_cursor from the previous page, using the same instance and metric")
+
+    def cursor_context(self, instance_id: str, since: int, until: int) -> str:
+        encoded = json.dumps((self.project_id, instance_id, self.metric, since, until)).encode()
+        return hashlib.sha256(encoded).hexdigest()[:24]
+
+    def window(self, instance_id: str, now: int) -> tuple[int, int, tuple[int, int] | None]:
+        if self.cursor is None:
+            until = now if self.until is None else self.until
+            since = max(0, until - 3600) if self.since is None else self.since
+            after = None
+        else:
+            start, end, timestamp, row_id, context = self.cursor.split(".")
+            since, until, sampled_at, sample_id = map(int, (start, end, timestamp, row_id))
+            if (context != self.cursor_context(instance_id, since, until)
+                    or self.since not in (None, since) or self.until not in (None, until)
+                    or not since <= sampled_at <= until or not 0 < sample_id <= MAX_SQLITE_INTEGER):
+                raise HTTPException(422, "监控游标与查询范围不匹配")
+            after = sampled_at, sample_id
+        if not since < until <= now or until - since > 30 * 86400:
+            raise HTTPException(422, "监控范围须为有效的过去时段，跨度至多 30 天")
+        return since, until, after
 
 
 class Project(BaseModel):
@@ -208,11 +233,11 @@ class Sample(BaseModel):
 
 class MetricPage(BaseModel):
     items: list[Sample]
-    next_offset: int | None
+    next_cursor: str | None
     since: int
     until: int
     available_from: int
-    last_sample_at: int | None
+    last_sample_at: int | None = Field(description="Latest eligible sample in the effective query window")
     last_synced_at: int | None
     status: State
 
@@ -230,8 +255,6 @@ def _scope(conn: Connection, project_id: str | None, instance_id: str | None = N
         if project_id not in selected:
             raise KeyError("找不到该项目")
         selected = {project_id: selected[project_id]}
-        if instance_id is not None:
-            data.instance(conn, project_id, instance_id)
     return data.Scope(project_id, instance_id), selected
 
 
@@ -239,9 +262,10 @@ def _scope(conn: Connection, project_id: str | None, instance_id: str | None = N
 def summary(query: Annotated[ScopeQuery, Query()], read: PublicRead) -> dict:
     conn, now = read
     scope, selected = query.resolve(conn)
+    usage = data.usage(conn, scope, selected, now, [])[None]
     return {"as_of": now, "timezone": "Asia/Shanghai", **query.model_dump(),
             "payments": data.payments(conn, scope, selected, now, [])[None],
-            "usage": data.usage(conn, scope, selected, now, [])[None],
+            "usage": usage,
             "today_estimate": data.today_estimate(conn, scope, selected, now)}
 
 
@@ -250,8 +274,8 @@ def daily(query: Annotated[TrendQuery, Query()], read: PublicRead) -> dict:
     conn, now = read
     scope, selected = query.resolve(conn)
     days = data.trend_days(PERIOD_DAYS[query.range], now)
-    payments = data.payments(conn, scope, selected, now, days)
     usage = data.usage(conn, scope, selected, now, days)
+    payments = data.payments(conn, scope, selected, now, days)
     dates = [_local_date(day).isoformat() for day in days]
     return {"as_of": now, "timezone": "Asia/Shanghai", **query.model_dump(),
             "days": [{"date": date, "payments": payments[date], "usage": usage[day]} for day, date in zip(days, dates)]}
@@ -300,12 +324,16 @@ def instance(instance_id: Id, query: Annotated[InstanceQuery, Query()], read: Pu
 def metrics(instance_id: Id, query: Annotated[MetricQuery, Query()], read: PublicRead) -> dict:
     conn, now = read
     item = data.instance(conn, query.project_id, instance_id)
-    until = now if query.until is None else query.until
-    since = max(0, until - 3600) if query.since is None else query.since
-    if not since < until <= now or until - since > 30 * 86400:
-        raise HTTPException(422, "监控范围须为有效的过去时段，跨度至多 30 天")
-    return data.metrics(conn, query.project_id, instance_id, query.metric, item["state"] == "Running",
-                        now, since, until, query.limit, query.offset)
+    since, until, after = query.window(instance_id, now)
+    result = data.metrics(conn, query.project_id, instance_id, query.metric, item["state"] == "Running",
+                          now, since, until, query.limit, after)
+    position = result.pop("next_position")
+    result["next_cursor"] = None
+    if position is not None:
+        sampled_at, sample_id = position
+        context = query.cursor_context(instance_id, since, until)
+        result["next_cursor"] = f"{since}.{until}.{sampled_at}.{sample_id}.{context}"
+    return result
 
 
 @cache

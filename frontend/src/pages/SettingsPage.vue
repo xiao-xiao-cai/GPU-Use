@@ -6,11 +6,12 @@ import FeishuEventPolicyPanel from '../components/FeishuEventPolicyPanel.vue'
 import FeishuSettingsDialog from '../components/FeishuSettingsDialog.vue'
 import McpSettingsPanel from '../components/McpSettingsPanel.vue'
 import NotificationFeed from '../components/NotificationFeed.vue'
+import PublicDataSettingsPanel from '../components/PublicDataSettingsPanel.vue'
 import { errorMessage, timeLabel } from '../display'
 
 const props = defineProps<{ settings?: Settings; projects: Project[]; routeQuery: URLSearchParams }>()
 const emit = defineEmits<{ saved: [settings: Settings]; reload: [] }>()
-const tabs = ['status', 'collection', 'feishu', 'site', 'deliveries', 'mcp']
+const tabs = ['status', 'collection', 'feishu', 'site', 'deliveries', 'mcp', 'public-data']
 const tab = computed<string | number>({
   get: () => tabs.find(name => name === props.routeQuery.get('tab')) ?? 'status',
   set: name => {
@@ -495,6 +496,9 @@ onScopeDispose(() => {
       </ElTabPane>
       <ElTabPane label="MCP 配置" name="mcp" lazy>
         <McpSettingsPanel v-if="tab === 'mcp'" />
+      </ElTabPane>
+      <ElTabPane label="数据开放" name="public-data" lazy>
+        <PublicDataSettingsPanel v-if="tab === 'public-data'" />
       </ElTabPane>
     </ElTabs>
     <FeishuSettingsDialog v-if="settings" v-model="feishuOpen" :config="settings.feishu" @saved="savedFeishu" />

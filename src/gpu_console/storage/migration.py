@@ -1,4 +1,4 @@
-"""Offline conversion of a v0.30.5 backup to the current console schema."""
+"""Offline conversion of supported console backups to the current schema."""
 
 import json
 import os
@@ -13,12 +13,15 @@ from gpu_console import storage
 from gpu_console.application import purchase_options, task_config, watches
 from gpu_console.application.idle_notices import SAMPLE_FRESHNESS
 from gpu_console.storage import (
-    catalog, dashboard_cost, dashboard_cost_rollups, dashboard_usage, instance_assets, instance_history, maintenance, refresh,
+    catalog, dashboard_cost, dashboard_cost_rollups, dashboard_usage, instance_assets, instance_history, maintenance,
+    public_keys, refresh,
 )
 
 SOURCE_VERSION = "v0.30.5"
 # Names, declared types and primary-key positions from an initialized v0.30.5 database.
 SOURCE_SCHEMA = "06d1d4d2e4a0a9672593c9265031ef48daf588b852b05d66982ee1e829dd9b98"
+SCHEMA_V1 = "7eec859cf1232ce1f7ebdf6b70ff74c13faa513364f36635b3e29d8972e78ca5"
+SUPPORTED_SOURCES = {0: (SOURCE_VERSION, SOURCE_SCHEMA), 1: ("v0.31.0–v0.32.0", SCHEMA_V1)}
 SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
 # Parent tables precede their dependents. Peak rows precede the samples that can extend them.
@@ -73,14 +76,16 @@ def _check_integrity(conn: sqlite3.Connection) -> None:
 
 
 def _source_stamp(conn: sqlite3.Connection, now: int) -> int:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
     tables = conn.execute("""SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'
-                             AND name<>'gpu_backup_metadata' ORDER BY name""").fetchall()
+                             AND name<>'gpu_backup_metadata' AND (?<>1 OR name<>'gpu_migration_install')
+                             ORDER BY name""", (version,)).fetchall()
     schema = [(name, [tuple(row) for row in conn.execute(
         "SELECT name,type,pk FROM pragma_table_info(?) ORDER BY name", (name,),
     )]) for (name,) in tables]
     fingerprint = sha256(json.dumps(schema, separators=(",", ":")).encode()).hexdigest()
-    if fingerprint != SOURCE_SCHEMA or conn.execute("PRAGMA user_version").fetchone()[0] != 0:
-        raise ValueError(f"此迁移入口需要 {SOURCE_VERSION} 的数据库备份")
+    if version not in SUPPORTED_SOURCES or fingerprint != SUPPORTED_SOURCES[version][1]:
+        raise ValueError("此迁移入口需要受支持的 v0.30.5 或结构版本 1 的数据库备份")
     stamp = conn.execute("SELECT backup_at FROM gpu_backup_metadata LIMIT 2").fetchall()
     if len(stamp) != 1 or type(stamp[0][0]) is not int or not 0 < stamp[0][0] <= now:
         raise ValueError("需要使用 gpu-admin backup 生成且时间有效的备份")
@@ -252,6 +257,9 @@ def _review(source: sqlite3.Connection, now: int, until: int) -> tuple[dict, dic
     _validate_json(source)
     blockers = _pending_blockers(source, now, until)
     conversions: dict[str, dict[str, str]] = {}
+    if source.execute("PRAGMA user_version").fetchone()[0] == 1:
+        return {"source_version": SUPPORTED_SOURCES[1][0], "backup_at": backup_at, "window_until": until,
+                "ready": not blockers, "blockers": blockers}, conversions
     work = (
         ("templates", "template", "SELECT * FROM templates ORDER BY id", lambda row: _template(source, row)),
         ("tasks", "task", """SELECT * FROM tasks WHERE status<>'canceled'
@@ -418,6 +426,8 @@ def _prepare(
     source: sqlite3.Connection, path: Path, conversions: dict[str, dict[str, str]], now: int,
     *, backup_digest: str | None = None,
 ) -> dict:
+    if source.execute("PRAGMA user_version").fetchone()[0] == 1:
+        return _prepare_v1(source, path, backup_digest)
     storage.initialize(path)
     with storage.connect(path) as target:
         with storage.transaction(target):
@@ -440,6 +450,28 @@ def _prepare(
             _check_integrity(target)
         _checkpoint(target)
     return counts
+
+
+def _prepare_v1(source: sqlite3.Connection, path: Path, backup_digest: str | None) -> dict:
+    os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    with storage.connect(path) as target:
+        source.backup(target)
+        with storage.transaction(target):
+            target.execute("DROP TABLE gpu_backup_metadata")
+            target.execute("DROP TABLE IF EXISTS gpu_migration_install")
+            target.execute("DELETE FROM sessions")
+            target.execute("DELETE FROM login_attempts")
+            target.execute("DELETE FROM system_status WHERE component IN ('worker','cloud')")
+            public_keys.initialize(target)
+            dashboard_usage.initialize_archive(target)
+            target.execute(f"PRAGMA user_version = {storage.SCHEMA_VERSION}")
+            if backup_digest is not None:
+                target.execute("CREATE TABLE gpu_migration_install (backup_digest TEXT PRIMARY KEY)")
+                target.execute("INSERT INTO gpu_migration_install VALUES (?)", (backup_digest,))
+            _check_integrity(target)
+        _checkpoint(target)
+    return {"billing_orders": source.execute("SELECT COUNT(*) FROM billing_orders").fetchone()[0],
+            "dashboard_usage_instance_days": source.execute("SELECT COUNT(*) FROM dashboard_usage_instance_days").fetchone()[0]}
 
 
 def _checkpoint(conn: sqlite3.Connection) -> None:
@@ -506,7 +538,7 @@ def install(db: Path, backup: Path, *, hold_seconds: int = 0) -> dict:
             raise ValueError("找不到等待切换的数据库")
         check_output_path(db, backup)
         with storage.connect(db) as conn:
-            if conn.execute("PRAGMA user_version").fetchone()[0] != 0:
+            if conn.execute("PRAGMA user_version").fetchone()[0] not in SUPPORTED_SOURCES:
                 raise ValueError("当前数据库不在待迁移结构")
             _checkpoint(conn)
         maintenance.backup_locked(db, backup)
@@ -557,6 +589,7 @@ def rollback(db: Path, backup: Path) -> dict:
             _checkpoint(conn)
         with _open_backup(backup) as source, TemporaryDirectory(dir=db.parent) as temp:
             backup_at = _source_stamp(source, storage.now())
+            source_version = SUPPORTED_SOURCES[source.execute("PRAGMA user_version").fetchone()[0]][0]
             prepared = Path(temp) / "rollback.sqlite3"
             os.close(os.open(prepared, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
             with storage.connect(prepared) as target:
@@ -565,4 +598,4 @@ def rollback(db: Path, backup: Path) -> dict:
                 _check_integrity(target)
                 _checkpoint(target)
             _replace_stopped(db, prepared)
-    return {"source_version": SOURCE_VERSION, "backup_at": backup_at, "ready": True, "blockers": []}
+    return {"source_version": source_version, "backup_at": backup_at, "ready": True, "blockers": []}

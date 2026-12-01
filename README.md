@@ -179,6 +179,45 @@ uv run --locked gpu-admin ssh close project-example instance-example
 
 阿里云邮件推送使用 `secrets/aliyun_access_key_id`、`secrets/aliyun_access_key_secret` 和 `secrets/aliyun_mail_sender`，当前使用华东 1 邮件推送端点。每个文件只保存对应值。设置权限为 `0600` 后，用 `setfacl -m u:10001:r-- <文件>` 授予 worker 读取权限，然后运行 `docker compose restart worker`。
 
+## 对外读取 GPU 使用情况
+
+登录「设置与通知 → 数据开放」，为每个接入项目签发一个 Key。每个 Key 可查询当前账号下所有项目的费用、用量和实例监控。明文在签发或轮换后显示一次。轮换或撤销后，旧 Key 对后续请求失效。
+
+将 Key 保存到接入项目后端的凭据设置，例如环境变量 `GPU_DATA_API_KEY`。`GPU_DATA_API_URL` 填客户端可达的 API 基址。本机默认使用 `http://127.0.0.1:18080/api/public/v1`。局域网填反代的局域网地址，公网填反代的 HTTPS 地址。
+
+```bash
+curl -fsS -H "Authorization: Bearer $GPU_DATA_API_KEY" "$GPU_DATA_API_URL/summary"
+curl -fsS -H "Authorization: Bearer $GPU_DATA_API_KEY" "$GPU_DATA_API_URL/instances?limit=20"
+curl -fsS -H "Authorization: Bearer $GPU_DATA_API_KEY" "$GPU_DATA_API_URL/openapi.json"
+```
+
+| GET 路径 | 参数和结果 |
+| --- | --- |
+| `/summary` | 默认返回整个账号在库内的累计费用、今日待入账估算和 GPU·小时。可用 `project_id` 筛选项目，另加 `instance_id` 筛选实例。|
+| `/daily` | 支持相同的范围筛选，`range=today\|7d\|30d`，默认 `30d`，含今天。|
+| `/projects` | 查当前与历史项目，按项目 ID 排序。|
+| `/instances` | 可用 `project_id` 筛选，`view=current\|archived`，默认 `current`，按项目和实例 ID 排序。|
+| `/instances/{instance_id}` | 传 `project_id`，读回该实例的最近状态与规格。|
+| `/instances/{instance_id}/metrics` | 传 `project_id`，可选 `metric`、`since`、`until`。监控样本按时间从新到旧返回，默认最近一小时。|
+
+列表使用 `limit` 和 `offset`，下一页传返回的 `next_offset`，其为 `null` 时读完。监控单页最多 1000 点，两个边界用 Unix 秒且含端点。跨度最多 30 天，有效采样范围同时受管理台的保留设置约束。翻页时固定 `since` 和 `until`。监控类型为 `gpu_utilization`、`gpu_memory_utilization`、`cpu_utilization` 和 `memory_utilization`。逐卡序列由 `series_id` 标识，样本单位为百分比。
+
+金额是人民币十进制字符串，按北京时间订单日统计已核实账单，退款可为负数。单实例查询只包含已归属费用。今日估算独立返回，已知付费时段已从估算扣除。用量用已观测的占卡时长乘卡数来计算，包含空闲占卡。累计值来自已保留的历史账单和用量记录，后续用量滚动归档。已有监控记录的早期缺口随响应中的记录日期和覆盖秒数体现。账号覆盖秒数按项目相加，单实例覆盖秒数按该实例的已确认采样区间计算。`ready` 表示相应数据源已有覆盖，`partial` 表示可用数据存在覆盖、采样或同步缺口，`pending` 表示尚无可用结果。估算的 `review` 表示部分资源待核对。确认的零用量为 `0`，缺少证据时为 `null`。
+
+### 公网和局域网入口
+
+保持 Web 的宿主机监听地址为回环地址。将下列位置规则放入接入方专用的反代虚拟主机。公网虚拟主机配置 HTTPS。局域网虚拟主机绑定对应的局域网接口。规则只转发带 `/api/public/v1/` 前缀的查询路径。
+
+```nginx
+location ^~ /api/public/v1/ {
+    limit_except GET { deny all; }
+    access_log off;
+    proxy_set_header Authorization $http_authorization;
+    proxy_pass http://127.0.0.1:18080/api/public/v1/;
+}
+location / { return 404; }
+```
+
 ## 升级、备份和恢复
 
 ### 从 GHCR 发布和升级
@@ -199,7 +238,7 @@ docker compose ps
 
 ### SQLite 结构切换
 
-新建环境会初始化当前结构。已有 v0.30.5 数据库使用 `gpu-admin migrate-db` 转换，保留账单、库存趋势、运行回执、实例档案和 MCP Key。Web 登录会话、未提交报价及预览会重新生成。先用运行中的 Web 创建在线备份，将目标摘要设为 `deployment_image`，再用目标镜像预检副本。`--hold-seconds` 填预计从停服到读回验收所需的秒数。
+新建环境会初始化当前结构。已有 v0.30.5 或结构版本 1（v0.31.0 至 v0.32.0）的数据库使用 `gpu-admin migrate-db` 转换，保留账单、库存趋势、运行回执、实例档案和 MCP Key。切换后重新登录 Web。先用运行中的 Web 创建在线备份，将目标摘要设为 `deployment_image`，再用目标镜像预检副本。`--hold-seconds` 填预计从停服到读回验收所需的秒数。
 
 ```bash
 docker compose exec -T web gpu-admin backup /app/data/preflight.sqlite3
@@ -233,7 +272,7 @@ docker compose exec web gpu-admin backup /app/data/before-upgrade.sqlite3
 
 如使用自定义访问控制，在调整绑定地址和端口前同步检查防火墙或反代配置。
 
-保留当前备份后，在 web、mcp 和 worker 均停止的窗口还原同一数据库结构的备份。恢复会注销原网页登录会话、撤销 MCP Key、启用只读核对并跳过还原时间之前的历史触发。
+保留当前备份后，在 web、mcp 和 worker 均停止的窗口还原同一数据库结构的备份。恢复会注销原网页登录会话、撤销 MCP Key 和数据开放 Key、启用只读核对并跳过还原时间之前的历史触发。
 
 ```bash
 docker compose stop

@@ -1,6 +1,7 @@
 """Persist observed GPU usage and project its daily dashboard totals."""
 
 import json
+from contextlib import nullcontext
 from datetime import date, datetime, time, timedelta
 from sqlite3 import Connection
 from typing import Literal
@@ -35,6 +36,36 @@ CREATE INDEX IF NOT EXISTS dashboard_usage_instance_days_retention ON dashboard_
 
 def initialize(conn: Connection) -> None:
     conn.executescript(SCHEMA)
+    initialize_archive(conn)
+
+
+def initialize_archive(conn: Connection) -> None:
+    conn.execute("""
+        CREATE TABLE dashboard_usage_archived_projects (
+            project_id TEXT PRIMARY KEY, observed_seconds INTEGER NOT NULL,
+            first_day INTEGER NOT NULL, last_day INTEGER NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE dashboard_usage_archived_instances (
+            project_id TEXT NOT NULL, instance_id TEXT NOT NULL, gpu_seconds INTEGER NOT NULL,
+            utilization_gpu_seconds REAL NOT NULL, first_day INTEGER NOT NULL, last_day INTEGER NOT NULL,
+            PRIMARY KEY(project_id,instance_id)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE dashboard_usage_instance_coverage (
+            project_id TEXT NOT NULL, instance_id TEXT NOT NULL, day INTEGER NOT NULL,
+            observed_seconds INTEGER NOT NULL, PRIMARY KEY(project_id,instance_id,day)
+        )
+    """)
+    conn.execute("CREATE INDEX dashboard_usage_instance_coverage_retention ON dashboard_usage_instance_coverage(day)")
+    conn.execute("""
+        CREATE TABLE dashboard_usage_archived_coverage (
+            project_id TEXT NOT NULL, instance_id TEXT NOT NULL, observed_seconds INTEGER NOT NULL,
+            first_day INTEGER NOT NULL, last_day INTEGER NOT NULL, PRIMARY KEY(project_id,instance_id)
+        )
+    """)
 
 
 def _local_date(timestamp: int) -> date:
@@ -98,6 +129,12 @@ def _record_interval(conn: Connection, project_id: str, initial: dict, current: 
                 (project_id, day, seconds),
             )
         conn.executemany(
+            """INSERT INTO dashboard_usage_instance_coverage VALUES (?,?,?,?)
+               ON CONFLICT(project_id,instance_id,day) DO UPDATE SET
+                   observed_seconds=observed_seconds+excluded.observed_seconds""",
+            ((project_id, instance_id, day, seconds) for instance_id, _, _ in classified),
+        )
+        conn.executemany(
             """INSERT INTO dashboard_usage_instance_days VALUES (?,?,?,?,?,?,?)
                ON CONFLICT(project_id,day,instance_id) DO UPDATE SET name=excluded.name,gpu_model=excluded.gpu_model,
                    gpu_seconds=gpu_seconds+excluded.gpu_seconds,
@@ -150,8 +187,35 @@ def restore_boundary(conn: Connection, timestamp: int) -> None:
 
 def trim(conn: Connection, timestamp: int) -> None:
     cutoff = _midnight(_local_date(timestamp) - timedelta(days=RETENTION_DAYS - 1))
-    conn.execute("DELETE FROM dashboard_usage_days WHERE day<?", (cutoff,))
-    conn.execute("DELETE FROM dashboard_usage_instance_days WHERE day<?", (cutoff,))
+    with nullcontext() if conn.in_transaction else storage.transaction(conn):
+        conn.execute("""
+            INSERT INTO dashboard_usage_archived_projects
+            SELECT project_id,SUM(observed_seconds),MIN(day),MAX(day)
+            FROM dashboard_usage_days WHERE day<? GROUP BY project_id
+            ON CONFLICT(project_id) DO UPDATE SET
+                observed_seconds=observed_seconds+excluded.observed_seconds,
+                first_day=MIN(first_day,excluded.first_day),last_day=MAX(last_day,excluded.last_day)
+        """, (cutoff,))
+        conn.execute("""
+            INSERT INTO dashboard_usage_archived_instances
+            SELECT project_id,instance_id,SUM(gpu_seconds),SUM(utilization_gpu_seconds),MIN(day),MAX(day)
+            FROM dashboard_usage_instance_days WHERE day<? GROUP BY project_id,instance_id
+            ON CONFLICT(project_id,instance_id) DO UPDATE SET
+                gpu_seconds=gpu_seconds+excluded.gpu_seconds,
+                utilization_gpu_seconds=utilization_gpu_seconds+excluded.utilization_gpu_seconds,
+                first_day=MIN(first_day,excluded.first_day),last_day=MAX(last_day,excluded.last_day)
+        """, (cutoff,))
+        conn.execute("""
+            INSERT INTO dashboard_usage_archived_coverage
+            SELECT project_id,instance_id,SUM(observed_seconds),MIN(day),MAX(day)
+            FROM dashboard_usage_instance_coverage WHERE day<? GROUP BY project_id,instance_id
+            ON CONFLICT(project_id,instance_id) DO UPDATE SET
+                observed_seconds=observed_seconds+excluded.observed_seconds,
+                first_day=MIN(first_day,excluded.first_day),last_day=MAX(last_day,excluded.last_day)
+        """, (cutoff,))
+        conn.execute("DELETE FROM dashboard_usage_days WHERE day<?", (cutoff,))
+        conn.execute("DELETE FROM dashboard_usage_instance_days WHERE day<?", (cutoff,))
+        conn.execute("DELETE FROM dashboard_usage_instance_coverage WHERE day<?", (cutoff,))
 
 
 def _automation(conn: Connection, project_id: str, since: int, now: int) -> dict:

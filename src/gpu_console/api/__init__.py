@@ -8,7 +8,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from gpu_console import storage
-from gpu_console.api import auth, automation_rules, catalog, dashboard, mcp_keys, resources, tasks
+from gpu_console.api import auth, automation_rules, catalog, dashboard, mcp_keys, public_data, resources, tasks
 from gpu_console.application.tasks import TaskTrashConflict
 from gpu_console.config import Config
 
@@ -31,6 +31,8 @@ def create_app(config: Config | None = None) -> FastAPI:
     app.include_router(tasks.router)
     app.include_router(automation_rules.router)
     app.include_router(mcp_keys.router)
+    app.include_router(public_data.router)
+    app.include_router(public_data.key_router)
 
     @app.exception_handler(TaskTrashConflict)
     async def task_conflict(_request: Request, exc: TaskTrashConflict):

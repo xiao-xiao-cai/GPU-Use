@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _shared_connection: ContextVar[tuple[Path, sqlite3.Connection] | None] = ContextVar(
     "shared_sqlite_connection", default=None,
@@ -98,12 +98,13 @@ def now() -> int:
 
 
 @contextmanager
-def connect(path: Path) -> Iterator[sqlite3.Connection]:
+def connect(path: Path, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
     shared = _shared_connection.get()
-    if shared is not None and path.resolve() == shared[0]:
+    if not read_only and shared is not None and path.resolve() == shared[0]:
         yield shared[1]
         return
-    conn = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
+    location = path.resolve().as_uri() + "?mode=ro" if read_only else path
+    conn = sqlite3.connect(location, uri=read_only, timeout=10, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
@@ -191,6 +192,7 @@ def _create_schema(conn: sqlite3.Connection) -> None:
     from gpu_console.storage.dashboard_usage import initialize as initialize_dashboard_usage
     from gpu_console.storage.instance_assets import initialize as initialize_assets
     from gpu_console.storage.instance_history import initialize as initialize_history
+    from gpu_console.storage.public_keys import initialize as initialize_public_keys
     from gpu_console.storage.refresh import initialize as initialize_refresh
     from gpu_console.storage.storage_cost import initialize as initialize_storage_cost
     from gpu_console.worker.collection import initialize as initialize_collection
@@ -213,6 +215,7 @@ def _create_schema(conn: sqlite3.Connection) -> None:
     initialize_capacity(conn)
     initialize_availability_rollups(conn)
     initialize_dashboard_usage(conn)
+    initialize_public_keys(conn)
     initialize_cardless(conn)
     initialize_dashboard_cost(conn)
     initialize_dashboard_cost_rollups(conn)

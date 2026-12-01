@@ -14,7 +14,7 @@ from gpu_console.application.automation_rules import restore_boundary
 from gpu_console.application.feishu_notices import cancel_restored as cancel_restored_feishu
 from gpu_console.application.tasks import mark_restored
 from gpu_console.mcp import auth as mcp_auth, common as mcp_tools
-from gpu_console.storage import dashboard_billed_cost_rollups, dashboard_cost, dashboard_cost_rollups, dashboard_usage
+from gpu_console.storage import dashboard_billed_cost_rollups, dashboard_cost, dashboard_cost_rollups, dashboard_usage, public_keys
 
 
 @contextmanager
@@ -85,6 +85,7 @@ def restore(path: Path, source: Path) -> tuple[int, int]:
                 conn.execute("DELETE FROM sessions")
                 conn.execute("DELETE FROM login_attempts")
                 mcp_auth.clear_on_restore(conn)
+                public_keys.clear_on_restore(conn)
                 mcp_tools.clear_previews(conn)
                 conn.execute("DELETE FROM instance_resize_quotes")
                 conn.execute("DELETE FROM system_status")

@@ -18,9 +18,13 @@ from gpu_console.api.resources import (
 from gpu_console.application import automation_rules, watches
 from gpu_console.application.feishu_notices import FeishuEventPolicy
 from gpu_console.application.notifications import PROJECT_ID, list_notifications
-from gpu_console.application.task_config import BootMode, CardlessSpec, SHANGHAI, next_time, run_deadline, shanghai_time, validate_config
+from gpu_console.application.task_config import (
+    BootMode, CardlessSpec, KEEPALIVE_KIND, KEEPALIVE_LEAD, SHANGHAI, next_time, run_deadline, shanghai_time,
+    validate_config,
+)
 from gpu_console.application.tasks import (
-    RunState, TaskListView, TaskStore, TaskTrashAction, encode, require_row, resolve_template, task_snapshot, task_view, termination_pending,
+    RunState, TaskListView, TaskStore, TaskTrashAction, encode, keepalive_timing, require_keepalive_slot, require_row,
+    resolve_template, task_snapshot, task_view, termination_pending,
 )
 from gpu_console.config import Config
 from gpu_console.mcp.auth import require_principal
@@ -34,7 +38,7 @@ Seconds = Annotated[int, Field(strict=True, ge=1, le=2_147_483_647)]
 NotificationId = Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
 EventId = Annotated[str, Field(min_length=1, max_length=500)]
 TaskOperation = Literal["create", "update", "resume", "trigger"]
-TaskKind = Literal["stock", "start", "acquire", "stop", "shutdown", "inspection"]
+TaskKind = Literal["stock", "start", "acquire", "stop", "shutdown", "inspection", "cardless_keepalive"]
 TaskEvent = Literal["acquisition_succeeded", "acquisition_expired", "shutdown_result", "task_result", "idle"]
 ChargeType = Literal["Postpay", "Spot", "Day", "Month"]
 
@@ -97,6 +101,12 @@ class TaskSchedule(Input):
     interval_seconds: StrictInt | None = None
 
 
+class BeforeReleaseSchedule(Input):
+    type: Literal["before_release"]
+    lead_seconds: int = Field(default=KEEPALIVE_LEAD, strict=True, ge=900, le=86400,
+                              description="回收前尝试无卡开机的提前量（秒）")
+
+
 class CapacityRetry(Input):
     interval_seconds: StrictInt
 
@@ -133,11 +143,11 @@ class TaskConfig(Input):
 class TaskDefinition(Input):
     name: Name
     kind: TaskKind
-    schedule: TaskSchedule
+    schedule: Annotated[TaskSchedule | BeforeReleaseSchedule, Field(discriminator="type")]
     config: TaskConfig = Field(default_factory=TaskConfig)
     channels: list[Channel] = Field(default_factory=lambda: ["site"], max_length=3)
     notification_events: list[TaskEvent] | None = None
-    window_seconds: Annotated[int, Field(strict=True, ge=1, le=604800)] = 7200
+    window_seconds: Annotated[int, Field(strict=True, ge=1, le=604800)] | None = None
     template_id: Id | None = None
     template_version: Version | None = None
 
@@ -188,7 +198,7 @@ def _require_project(conn: Connection, project_id: str) -> None:
 
 def _bind_task_instance(conn: Connection, body: dict) -> dict:
     config = body["config"]
-    if body["kind"] not in {"start", "stop", "shutdown", "inspection"} or not config.get("instance_id"):
+    if body["kind"] not in {"start", "stop", "shutdown", "inspection", KEEPALIVE_KIND} or not config.get("instance_id"):
         return body
     project_id, instance_id = body["project_id"], config["instance_id"]
     snapshot = storage.snapshot(conn, "instances", project_id)
@@ -241,7 +251,13 @@ def _task_context(
         raise ValueError("实例存在待核对的释放操作")
     now = storage.now()
     planned_at = current["next_at"] if current else None
-    if current is None or (operation == "update" and current["schedule"] != effective["schedule"]):
+    if effective["kind"] == KEEPALIVE_KIND:
+        if operation == "trigger":
+            raise ValueError("保活任务按回收时间触发")
+        if operation in {"create", "resume"}:
+            require_keepalive_slot(conn, effective | ({"id": task_id} if task_id else {}))
+        planned_at = None
+    elif current is None or (operation == "update" and current["schedule"] != effective["schedule"]):
         planned_at = TaskStore._valid_initial_time(effective, now)
     if operation == "resume" and planned_at is not None and run_deadline(effective, planned_at) < now:
         planned_at = next_time(effective["schedule"], now)
@@ -375,15 +391,18 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
     def get_task(project_id: Id, task_id: Id) -> dict[str, Any]:
         return store.get_task(task_id, project_id)
 
-    @writer("gpu_preview_task", "预览定时任务的创建、修改、恢复或立即触发。采购类操作提交前须预览并确认。")
+    @writer("gpu_preview_task", "预览定时任务。cardless_keepalive 按 before_release 触发，无卡运行 60 秒后关机。采购类操作提交前须预览并确认。")
     def preview_task(
         project_id: Id, operation: TaskOperation, definition: TaskDefinition | None = None,
         task_id: Id | None = None, expected_version: Version | None = None,
     ) -> dict[str, Any]:
         with storage.connect(config.db) as conn:
             context = _task_context(conn, project_id, operation, definition, task_id, expected_version)
+            timing = keepalive_timing(conn, context["definition"], storage.now()) if (
+                context["definition"]["kind"] == KEEPALIVE_KIND
+            ) else {}
         effective = context["definition"]
-        planned_at = context["planned_at"]
+        planned_at = timing.get("planned_at", context["planned_at"])
         if operation == "trigger":
             planned_at = storage.now()
             if effective["kind"] == "shutdown":
@@ -393,7 +412,7 @@ def register(server: ConsoleMCPServer, config: Config) -> None:
             "preview_id": receipt, "expires_in_seconds": 300, "confirmation_required": effective["kind"] == "acquire",
             "project_id": project_id, "task_id": task_id, "operation": operation,
             "definition": effective, "planned_at": planned_at, "planned_at_shanghai": shanghai_time(planned_at),
-            "time_zone": str(SHANGHAI),
+            "time_zone": str(SHANGHAI), **timing,
         }
 
     @writer("gpu_create_task", "创建定时任务。采购任务需要同一配置的有效 preview_id。")

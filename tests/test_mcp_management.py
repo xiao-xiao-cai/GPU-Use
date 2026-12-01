@@ -6,8 +6,9 @@ from fastapi.testclient import TestClient
 from gpu_console import storage
 from gpu_console.application.tasks import TaskStore, insert_run
 from gpu_console.config import Config
-from gpu_console.mcp import auth, management, server
+from gpu_console.mcp import auth, management, queries, server
 from gpu_console.mcp.server import create_mcp_app
+from gpu_console.worker.tasks import TaskRunner
 
 PROJECT = "project-alpha"
 OTHER = "project-beta"
@@ -17,7 +18,11 @@ INSTANCE = "fake-gpu"
 @pytest.fixture
 def mcp(tmp_path, monkeypatch):
     cfg = Config(tmp_path / "data", tmp_path / "secrets", tmp_path / "static", False, False)
-    monkeypatch.setattr(server, "register_tools", management.register)
+    def register(mcp_server, config):
+        management.register(mcp_server, config)
+        queries.register(mcp_server, config)
+
+    monkeypatch.setattr(server, "register_tools", register)
     with TestClient(create_mcp_app(cfg), base_url=f"http://{cfg.mcp_bind_ip}:{cfg.mcp_bind_port}") as client:
         with storage.connect(cfg.db) as conn:
             token = auth.issue(conn, name="Test client", manage=True, ssh=True, days=None)["token"]
@@ -59,6 +64,41 @@ def schedule():
 def machine_spec():
     return {"gpu_model": "A100", "gpu": 1, "cpu": 8, "memory_gb": 32, "image_id": "fake-image",
             "charge_type": "Postpay"}
+
+
+def test_keepalive_preview_create_and_run_receipt_through_mcp(mcp):
+    call, cfg = mcp
+    now = storage.now()
+    release_at = now + 1000
+    instance = {"id": INSTANCE, "project_id": PROJECT, "region": "cn-wlcb", "zone": "cn-wlcb-01",
+                "state": "Stopped", "charge_type": "Postpay", "support_without_gpu_start": True,
+                "start_time": now - 7200, "release_time": release_at}
+    with storage.connect(cfg.db) as conn:
+        conn.execute("UPDATE snapshots SET data=? WHERE kind='instances' AND scope=?", (json.dumps([instance]), PROJECT))
+
+    definition = {"name": "回收前保活", "kind": "cardless_keepalive", "schedule": {"type": "before_release"},
+                  "config": {"instance_id": INSTANCE, "without_gpu_spec": "C"}}
+    preview = call("preview_task", project_id=PROJECT, operation="create", definition=definition)
+    assert preview["release_at"] == release_at and preview["start_cutoff_at"] == release_at - 120
+    task = call("create_task", project_id=PROJECT, definition=definition, request_id="keepalive-create",
+                preview_id=preview["preview_id"])
+    assert task["schedule"] == {"type": "before_release", "lead_seconds": 1800}
+    call("trigger_task", project_id=PROJECT, task_id=task["id"], request_id="keepalive-trigger", error="按回收时间")
+
+    class Cloud:
+        def instances(self, project_id, zones):
+            assert project_id == PROJECT and zones == [{"region": "cn-wlcb", "zone": "cn-wlcb-01"}]
+            return [instance]
+
+    # Use a near-expiry readback to expose a real scheduler-generated receipt through MCP.
+    instance["release_time"] = now + 90
+    runner = TaskRunner(TaskStore(cfg.db, clock=lambda: task["next_at"]), Cloud())
+    runner.tick()
+    [run] = call("list_runs", project_id=PROJECT, task_id=task["id"])["items"]
+    receipt = call("get_run", project_id=PROJECT, run_id=run["id"])
+    assert receipt["kind"] == "cardless_keepalive" and receipt["state"] == "missed"
+    assert receipt["result"]["release_time_before"] == now + 90
+    call("get_run", project_id=OTHER, run_id=run["id"], error="此项目下没有该运行记录")
 
 
 def test_task_version_scope_replays_and_archive_history(mcp):

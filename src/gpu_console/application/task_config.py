@@ -8,7 +8,12 @@ from zoneinfo import ZoneInfo
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-PRESETS = {"stock", "start", "acquire", "stop", "shutdown", "inspection"}
+KEEPALIVE_KIND = "cardless_keepalive"
+KEEPALIVE_LEAD = 1800
+KEEPALIVE_START_MARGIN = 120
+KEEPALIVE_DURATION = 60
+KEEPALIVE_POLL_SECONDS = 300
+PRESETS = {"stock", "start", "acquire", "stop", "shutdown", "inspection", KEEPALIVE_KIND}
 CHARGES = {"Postpay", "Spot", "Day", "Month"}
 NOTIFICATION_CHANNELS = {"site", "feishu", "email"}
 TASK_EVENTS = ("acquisition_succeeded", "acquisition_expired", "shutdown_result", "task_result", "idle")
@@ -118,6 +123,15 @@ def validate_spec(config: dict, *, pool_only: bool = False) -> dict:
 def validate_config(kind: str, source: object, *, immediate: bool = False) -> dict:
     if not isinstance(source, dict):
         raise ValueError("任务配置无效")
+    if kind == KEEPALIVE_KIND:
+        reject_extra_fields(source, (*INSTANCE_FIELDS, "without_gpu_spec", "email"))
+        if source.get("without_gpu_spec") not in CARDLESS_SPECS:
+            raise ValueError("请选择可用的无卡开机配置")
+        config = {field: text(source.get(field), field) for field in INSTANCE_FIELDS}
+        config["without_gpu_spec"] = source["without_gpu_spec"]
+        if source.get("email") is not None:
+            config["email"] = email_address(source["email"])
+        return config
     if kind == "stock":
         reject_extra_fields(source, (*STOCK_FIELDS, "email"))
         config = validate_spec(source, pool_only=True)
@@ -211,12 +225,20 @@ def validate_task(body: dict) -> dict:
         raise ValueError("填入任务时间")
     source = body["schedule"]
     schedule_type = text(source.get("type"), "计划类型")
-    if schedule_type not in {"once", "daily", "weekly", "interval"}:
-        raise ValueError("计划类型无效")
-    schedule = {"type": schedule_type, "at": integer(source.get("at"), "计划时间")}
-    if schedule_type == "interval":
-        minimum = SHUTDOWN_MINIMUM + 60 if kind == "shutdown" else 60
-        schedule["interval_seconds"] = integer(source.get("interval_seconds"), "间隔秒数", minimum, 31_536_000)
+    if kind == KEEPALIVE_KIND:
+        if schedule_type != "before_release" or "window_seconds" in body:
+            raise ValueError("保活任务按回收时间触发，请填写提前量")
+        reject_extra_fields(source, ("type", "lead_seconds"))
+        schedule = {"type": schedule_type, "lead_seconds": integer(
+            source.get("lead_seconds", KEEPALIVE_LEAD), "回收前提前量（秒）", 900, 86400,
+        )}
+    else:
+        if schedule_type not in {"once", "daily", "weekly", "interval"}:
+            raise ValueError("计划类型无效")
+        schedule = {"type": schedule_type, "at": integer(source.get("at"), "计划时间")}
+        if schedule_type == "interval":
+            minimum = SHUTDOWN_MINIMUM + 60 if kind == "shutdown" else 60
+            schedule["interval_seconds"] = integer(source.get("interval_seconds"), "间隔秒数", minimum, 31_536_000)
     config = validate_config(kind, body.get("config", {}))
     if kind == "shutdown":
         config.pop("shutdown_at", None)
@@ -230,7 +252,9 @@ def validate_task(body: dict) -> dict:
         "project_id": text(body.get("project_id"), "项目"),
         "kind": kind,
         "schedule": schedule,
-        "window_seconds": integer(body.get("window_seconds", 7200), "窗口秒数", 1, 604800),
+        **({} if kind == KEEPALIVE_KIND else {
+            "window_seconds": integer(body.get("window_seconds", 7200), "窗口秒数", 1, 604800),
+        }),
         "config": config,
         "channels": channel_list(body.get("channels", ["site"]), config),
         "notification_events": list(dict.fromkeys(events)),
@@ -252,6 +276,9 @@ def next_time(schedule: dict, after: int, *, inclusive: bool = True) -> int | No
 
 
 def run_deadline(snapshot: dict, scheduled_at: int) -> int:
+    if snapshot["kind"] == KEEPALIVE_KIND:
+        release_at = snapshot.get("release_time_before")
+        return release_at - KEEPALIVE_START_MARGIN if release_at is not None else scheduled_at
     if snapshot["kind"] == "shutdown":
         target = snapshot["config"].get("shutdown_at", scheduled_at)
         return target - SHUTDOWN_MINIMUM

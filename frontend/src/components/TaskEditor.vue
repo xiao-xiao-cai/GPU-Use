@@ -5,7 +5,7 @@ import LocationFields from './LocationFields.vue'
 import InstanceStorageFields from './InstanceStorageFields.vue'
 import { uniqueLocations, useLocationNames, zoneKey, type CatalogRow } from '../catalog'
 import {
-  request, type BootMode, type CardlessSpec, type Channel, type Instance, type InstanceStorageSelection, type NotificationEvent, type Preview, type Schedule,
+  request, type BootMode, type CalendarSchedule, type CardlessSpec, type Channel, type Instance, type InstanceStorageSelection, type NotificationEvent, type Preview,
   type ComputeSpec, type Task, type TaskConfig, type TaskDraft, type TaskKind, type Template, type Zone,
 } from '../api/client'
 import { cardlessProfileLabel, cardlessUnavailable, chargeLabels, errorMessage, instanceLabels, localInput, timeLabel, unixTime, useSnapshot } from '../display'
@@ -25,8 +25,9 @@ const kindLabels: Record<TaskKind, string> = {
   stop: '关机',
   shutdown: '云端定时关机',
   inspection: '巡检',
+  cardless_keepalive: '回收前无卡保活',
 }
-const scheduleLabels: Record<Schedule['type'], string> = {
+const scheduleLabels: Record<CalendarSchedule['type'], string> = {
   once: '一次性', daily: '每天', weekly: '每周', interval: '固定间隔',
 }
 const eventOptions: { value: NotificationEvent; label: string }[] = [
@@ -37,6 +38,7 @@ const eventOptions: { value: NotificationEvent; label: string }[] = [
   { value: 'idle', label: '本次启动或新建实例持续空闲' },
 ]
 const scheduleAt = ref('')
+const leadMinutes = ref(30)
 const shutdownAt = ref('')
 const shutdownChoice = ref<'none' | 'absolute' | 'duration'>('none')
 const shutdownMinutes = ref(120)
@@ -48,7 +50,7 @@ const capacityRetry = ref(true)
 const capacityRetrySeconds = ref(60)
 const kind = ref<TaskKind>('stock')
 const name = ref('')
-const scheduleType = ref<Schedule['type']>('once')
+const scheduleType = ref<CalendarSchedule['type']>('once')
 const spec = ref<ComputeSpec>(blankSpec())
 const zones = ref<Zone[]>([{ region: '', zone: '' }])
 const specFields = ref<InstanceType<typeof SpecFields>>()
@@ -77,19 +79,23 @@ const locations = computed(() => uniqueLocations(catalog.value.data))
 const { zoneName } = useLocationNames()
 const instance = computed(() => props.instances.find(item => item.id === instanceId.value))
 const cardlessProfiles = computed(() => instance.value?.cardless_profiles ?? [])
+const keepalive = computed(() => kind.value === 'cardless_keepalive')
+const needsCardlessProfile = computed(() => keepalive.value || (kind.value === 'start' && bootMode.value === 'without_gpu'))
 const hasCapacityRetry = computed(() => kind.value === 'start' && bootMode.value === 'with_gpu' && capacityRetry.value)
 const hasSpot = computed(() => hasMachineSpec.value ? spec.value.charge_type === 'Spot' : instance.value?.charge_type === 'Spot')
-const hasInstance = computed(() => ['start', 'stop', 'shutdown'].includes(kind.value))
+const hasInstance = computed(() => keepalive.value || ['start', 'stop', 'shutdown'].includes(kind.value))
 const linkedShutdown = computed(() => ['start', 'acquire'].includes(kind.value) && !hasSpot.value)
-const availableEventOptions = computed(() => eventOptions.filter(event => event.value !== 'idle'
-  || (kind.value === 'start' && bootMode.value === 'with_gpu') || kind.value === 'acquire'))
+const availableEventOptions = computed(() => keepalive.value
+  ? [{ value: 'task_result' as const, label: '保活结果与待核对' }]
+  : eventOptions.filter(event => event.value !== 'idle'
+    || (kind.value === 'start' && bootMode.value === 'with_gpu') || kind.value === 'acquire'))
 const liveTemplate = computed(() => hasMachineSpec.value && followsTemplate.value)
 const budgetLabel = computed(() => ['Day', 'Month'].includes(spec.value.charge_type) ? '整单金额上限（元）' : '每小时报价上限（元）')
 const step = ref(0)
 const stepLabels = ['对象与规格', '安排与通知', '预览与确认']
 const stepHeading = ref<HTMLElement>()
 const stepError = ref<HTMLElement>()
-const fieldError = ref<'instance' | 'cardless' | 'schedule' | 'shutdown' | 'capacity-retry' | ''>('')
+const fieldError = ref<'instance' | 'cardless' | 'lead' | 'schedule' | 'shutdown' | 'capacity-retry' | ''>('')
 let previewRequest: AbortController | undefined
 let disposed = false
 
@@ -144,9 +150,12 @@ function initialize(task?: Task) {
   kind.value = task?.kind ?? 'stock'
   name.value = task?.name ?? ''
   const now = Math.floor(Date.now() / 1000)
-  scheduleAt.value = localInput(task?.next_at ?? task?.schedule.at ?? now + 900)
-  scheduleType.value = task?.schedule.type ?? 'once'
-  intervalMinutes.value = (task?.schedule.interval_seconds ?? 3600) / 60
+  const schedule = task?.schedule
+  const calendar = schedule?.type === 'before_release' ? undefined : schedule
+  leadMinutes.value = schedule?.type === 'before_release' ? schedule.lead_seconds / 60 : 30
+  scheduleAt.value = localInput(task?.next_at ?? calendar?.at ?? now + 900)
+  scheduleType.value = calendar?.type ?? 'once'
+  intervalMinutes.value = (calendar?.interval_seconds ?? 3600) / 60
   windowMinutes.value = (task?.window_seconds ?? 7200) / 60
   capacityRetry.value = !task || Boolean(task.config.capacity_retry)
   capacityRetrySeconds.value = task?.config.capacity_retry?.interval_seconds ?? 60
@@ -220,9 +229,9 @@ function draft(): TaskDraft {
     if (kind.value === 'shutdown' && hasSpot.value) throw new Error('抢占式实例不支持定时关机。')
     Object.assign(config, { instance_id: instance.value.id, region: instance.value.region, zone: instance.value.zone })
   }
-  if (kind.value === 'start' && bootMode.value === 'without_gpu') {
+  if (needsCardlessProfile.value) {
     if (!cardlessProfiles.value.some(profile => profile.spec === cardlessSpec.value)) throw new Error('请选择可用的无卡开机配置。')
-    config.boot_mode = bootMode.value
+    if (!keepalive.value) config.boot_mode = bootMode.value
     config.without_gpu_spec = cardlessSpec.value
   }
   if (linkedShutdown.value && kind.value === 'start' && shutdownChoice.value === 'duration') {
@@ -236,20 +245,20 @@ function draft(): TaskDraft {
     config.capacity_retry = { interval_seconds: capacityRetrySeconds.value }
   }
   if (channels.value.includes('email')) config.email = email.value
-  const schedule: Schedule = {
+  const schedule: CalendarSchedule = {
     type: scheduleType.value,
-    at: unixTime(scheduleAt.value),
+    at: keepalive.value ? 0 : unixTime(scheduleAt.value),
     interval_seconds: scheduleType.value === 'interval' ? Math.round(intervalMinutes.value * 60) : undefined,
   }
   const task = props.task
-  if (task && schedule.type === task.schedule.type && schedule.interval_seconds === task.schedule.interval_seconds
+  if (task && task.schedule.type !== 'before_release' && schedule.type === task.schedule.type && schedule.interval_seconds === task.schedule.interval_seconds
     && scheduleAt.value === localInput(task.next_at ?? task.schedule.at)) schedule.at = task.schedule.at
   return {
     name: name.value,
     project_id: props.projectId,
     kind: kind.value,
-    schedule,
-    window_seconds: Math.round(windowMinutes.value * 60),
+    schedule: keepalive.value ? { type: 'before_release', lead_seconds: Math.round(leadMinutes.value * 60) } : schedule,
+    window_seconds: keepalive.value ? undefined : Math.round(windowMinutes.value * 60),
     config,
     channels: channels.value,
     notification_events: availableEventOptions.value.map(event => event.value)
@@ -307,7 +316,7 @@ function advance() {
       invalidField('instance', '请选择支持此项操作的项目实例。')
       return
     }
-    if (kind.value === 'start' && bootMode.value === 'without_gpu'
+    if (needsCardlessProfile.value
       && !cardlessProfiles.value.some(profile => profile.spec === cardlessSpec.value)) {
       invalidField('cardless', '请选择可用的无卡开机配置。')
       return
@@ -327,7 +336,11 @@ function advance() {
     }
     step.value = 1
   } else if (step.value === 1) {
-    if (!Number.isFinite(unixTime(scheduleAt.value))) {
+    if (keepalive.value && (!Number.isFinite(leadMinutes.value) || leadMinutes.value < 15 || leadMinutes.value > 1440)) {
+      invalidField('lead', '请输入 15 至 1440 分钟的提前量。')
+      return
+    }
+    if (!keepalive.value && !Number.isFinite(unixTime(scheduleAt.value))) {
       invalidField('schedule', '请选择北京时间。')
       return
     }
@@ -459,7 +472,7 @@ onScopeDispose(() => {
             <ElInput v-model.trim="name" maxlength="200" required />
           </ElFormItem>
           <ElFormItem label="任务类型">
-            <ElSelect v-model="kind">
+            <ElSelect v-model="kind" :disabled="Boolean(task)">
               <ElOption v-for="(label, value) in kindLabels" :key="value" :value="value" :label="label" />
             </ElSelect>
           </ElFormItem>
@@ -471,9 +484,11 @@ onScopeDispose(() => {
           </ElFormItem>
           <ElFormItem v-if="hasInstance" label="目标实例" for="task-instance"
             :error="fieldError === 'instance' ? editorError : undefined">
-            <ElSelect id="task-instance" v-model="instanceId" placeholder="选择项目实例">
+            <ElSelect id="task-instance" v-model="instanceId" placeholder="选择项目实例"
+              :disabled="keepalive && Boolean(task)"
+              @change="() => { if (keepalive) cardlessSpec = cardlessProfiles[0]?.spec }">
               <ElOption v-for="item in instances" :key="item.id" :value="item.id"
-                :disabled="kind === 'shutdown' && item.charge_type === 'Spot'"
+                :disabled="(kind === 'shutdown' && item.charge_type === 'Spot') || (keepalive && !item.cardless_profiles?.length)"
                 :label="(item.name || item.id) + ' · ' + (instanceLabels[item.state] || item.state)
                   + ' · ' + (chargeLabels[item.charge_type ?? ''] || '计费未知')" />
             </ElSelect>
@@ -485,7 +500,7 @@ onScopeDispose(() => {
             </ElSelect>
             <span v-if="instance && !cardlessProfiles.length" class="muted">{{ cardlessUnavailable(instance) }}</span>
           </ElFormItem>
-          <ElFormItem v-if="kind === 'start' && bootMode === 'without_gpu'" label="无卡开机配置" for="task-cardless"
+          <ElFormItem v-if="needsCardlessProfile" label="无卡开机配置" for="task-cardless"
             :error="fieldError === 'cardless' ? editorError : undefined">
             <ElSelect id="task-cardless" v-model="cardlessSpec">
               <ElOption v-for="profile in cardlessProfiles" :key="profile.spec" :value="profile.spec"
@@ -543,7 +558,11 @@ onScopeDispose(() => {
       <div class="editor-fields">
         <fieldset class="editor-fields">
           <legend>预约安排</legend>
-          <div class="form-grid">
+          <ElFormItem v-if="keepalive" label="回收前提前量（分钟）" for="task-lead"
+            :error="fieldError === 'lead' ? editorError : undefined">
+            <ElInput id="task-lead" v-model.number="leadMinutes" type="number" min="15" max="1440" step="any" required />
+          </ElFormItem>
+          <div v-else class="form-grid">
             <ElFormItem label="周期">
               <ElSelect v-model="scheduleType">
                 <ElOption v-for="(label, value) in scheduleLabels" :key="value" :value="value" :label="label" />
@@ -626,16 +645,20 @@ onScopeDispose(() => {
       <ElSkeleton v-if="editorPending" animated :rows="3" role="status" aria-label="正在读取服务端预览" />
       <template v-if="preview">
         <ElDescriptions :column="2" border>
-          <ElDescriptionsItem label="下一次执行">
-            {{ preview.scheduled_at === null ? '暂无后续执行' : timeLabel(preview.scheduled_at) }}
+          <ElDescriptionsItem v-if="keepalive" label="平台预计回收">
+            {{ preview.release_at ? timeLabel(preview.release_at) : '等待平台返回回收时间' }}
+          </ElDescriptionsItem>
+          <ElDescriptionsItem :label="keepalive ? '预计开机' : '下一次执行'">
+            {{ preview.scheduled_at === null ? (keepalive ? '等待可执行时段' : '暂无后续执行') : timeLabel(preview.scheduled_at) }}
           </ElDescriptionsItem>
           <ElDescriptionsItem v-if="preview.deadline_at !== null"
-            :label="kind === 'shutdown' ? '登记截止' : hasCapacityRetry ? '首次执行窗口截止' : '窗口截止'">
+            :label="keepalive ? '最晚开机' : kind === 'shutdown' ? '登记截止' : hasCapacityRetry ? '首次执行窗口截止' : '窗口截止'">
             {{ timeLabel(preview.deadline_at) }}
           </ElDescriptionsItem>
           <ElDescriptionsItem v-if="preview.boot_mode" label="开机模式">
             {{ preview.boot_mode === 'without_gpu' ? `无卡 · ${cardlessProfileLabel(cardlessProfiles.find(profile => profile.spec === preview?.without_gpu_spec))}` : '有卡' }}
           </ElDescriptionsItem>
+          <ElDescriptionsItem v-if="keepalive" label="每轮关机">确认无卡开机后，按平台启动时间满 60 秒提交关机</ElDescriptionsItem>
           <ElDescriptionsItem v-if="preview.shutdown_after_seconds" label="每轮关机规则">
             本轮实际开机后运行 {{ Number((preview.shutdown_after_seconds / 60).toFixed(2)) }} 分钟；已运行时保留原预约
           </ElDescriptionsItem>
@@ -659,7 +682,7 @@ onScopeDispose(() => {
             <template v-else-if="zoneStorage[zoneKey(item)]?.shared_storage?.mode === 'cfs_attach'"> · 挂载已有 CFS</template>
           </li>
         </ul>
-        <p v-if="hasInstance || kind === 'acquire'">
+        <p v-if="!keepalive && (hasInstance || kind === 'acquire')">
           可能匹配实例 {{ preview.matching_instances.length }} 台。执行前由后台重新读取云端状态。
         </p>
         <ul v-if="preview.matching_instances.length" class="row-list">

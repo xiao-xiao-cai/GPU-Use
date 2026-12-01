@@ -10,7 +10,7 @@ from gpu_console.adapters.compshare import CloudError, create_instance_name
 from gpu_console.application import automation_rules, feishu_notices, instance_release, instance_resize, watches
 from gpu_console.application.purchase_options import platform_candidates, purchase_specs, verify_purchase_spec
 from gpu_console.application.task_config import (
-    COMPUTE_FIELDS, SHUTDOWN_MINIMUM, SPEC_FIELDS, disk_key, includes_event, match_spec, run_window_expired,
+    COMPUTE_FIELDS, KEEPALIVE_KIND, SHUTDOWN_MINIMUM, SPEC_FIELDS, disk_key, includes_event, match_spec, run_window_expired,
     shutdown_registration_closed,
 )
 from gpu_console.application.tasks import (
@@ -25,7 +25,7 @@ from gpu_console.application.tasks import (
     write_audit,
 )
 from gpu_console.storage import capacity, cardless, instance_history, refresh
-from gpu_console.worker import shared_storage, shutdown
+from gpu_console.worker import keepalive, shared_storage, shutdown
 
 
 INSTANCE_CHANGE_PHASES = {"verify_reboot", "verify_rename", "verify_terminate", "verify_resize"}
@@ -62,16 +62,22 @@ class TaskRunner:
         with storage.connect(self.store.path) as conn:
             runs = [run_view(row) for row in conn.execute(
                 """SELECT * FROM task_runs WHERE (state IN ('queued','waiting','reconciling') OR phase='review_shutdown')
-                     AND next_check<=? ORDER BY next_check,
+                     AND next_check<=? ORDER BY
+                     CASE WHEN phase IN ('keepalive_wait_stop','verify_keepalive_stop') THEN 0 ELSE 1 END, next_check,
                      CASE WHEN json_extract(snapshot,'$.kind')='stop' THEN 0 ELSE 1 END,
                      scheduled_at,created_at,id LIMIT ?""",
                 (self.store.now(), limit),
             )]
         for run in runs:
             self._run(run)
+        if not any(run["kind"] == KEEPALIVE_KIND for run in runs):
+            keepalive.poll(self)
         return len(runs)
 
     def _run(self, run: dict) -> None:
+        if run["kind"] == KEEPALIVE_KIND:
+            keepalive.advance(self, run)
+            return
         single_purchase = _single_purchase(run)
         if run["phase"]:
             action = self._reconcile
@@ -154,16 +160,18 @@ class TaskRunner:
 
     def _transition(
         self, run: dict, state: str, reason: str, result: dict | None = None, *,
-        phase: str | None = None, policy_event: feishu_notices.FeishuEvent | None = None,
+        phase: str | None = None, policy_event: feishu_notices.FeishuEvent | None = None, next_check: int | None = None,
     ) -> None:
         with storage.connect(self.store.path) as conn, storage.transaction(conn):
             current = self._current(conn, run)
             if current is not None:
-                self._write_transition(conn, current, state, reason, result or {}, phase=phase, policy_event=policy_event)
+                self._write_transition(conn, current, state, reason, result or {}, phase=phase,
+                                       policy_event=policy_event, check_at=next_check)
 
     def _write_transition(
         self, conn, run: dict, state: str, reason: str, result: dict, *,
         phase: str | None = None, notify: bool = True, policy_event: feishu_notices.FeishuEvent | None = None,
+        check_at: int | None = None,
     ) -> None:
         now = self.store.now()
         merged = run["result"] | result
@@ -190,6 +198,8 @@ class TaskRunner:
             deadline = merged.get("creation_readback_deadline_at")
             if type(deadline) is int and deadline > now:
                 next_check = min(next_check, deadline)
+        if check_at is not None:
+            next_check = check_at
         if run["result"].get("instance_recheck_pending") and result.get("instance_recheck_pending") is False:
             write_audit(conn, run["id"], "instance_recheck_result", result["instance_review"], now)
         conn.execute(
@@ -784,13 +794,14 @@ class TaskRunner:
 
     def _claim(self, run: dict, action: str, result: dict, phase: str) -> tuple[dict, int] | None:
         now = self.store.now()
+        cleanup = run["kind"] == KEEPALIVE_KIND and run["phase"] == "keepalive_wait_stop" and action == "stop"
         with storage.connect(self.store.path) as conn, storage.transaction(conn):
             current = self._current(conn, run)
-            if current is None or current["stopped"]:
+            if current is None or (current["stopped"] and not cleanup):
                 return None
             if self.read_only or storage.get_settings(conn)["restore_gate"]:
                 return None
-            if _expired(current, now):
+            if not cleanup and _expired(current, now):
                 if shutdown_registration_closed(current, now):
                     self._write_transition(conn, current, "expired", SHUTDOWN_CUTOFF, {"shutdown_cutoff_reached": True})
                 return None
@@ -828,19 +839,25 @@ class TaskRunner:
                     self._write_transition(conn, current, "failed", "存在关联的启用任务、规则或待核对操作，请重新预览释放", result)
                     return None
                 if action != "terminate" and instance_release.has_pending_termination(conn, current["project_id"], result["instance_id"]):
-                    self._write_transition(conn, current, "failed", "此实例有待完成的释放操作", result)
+                    if run["kind"] == KEEPALIVE_KIND:
+                        keepalive.blocked_by_termination(self, conn, current, result)
+                    else:
+                        self._write_transition(conn, current, "failed", "此实例有待完成的释放操作", result)
                     return None
                 if action != "resize" and "instance_id" in result and instance_resize.pending(
                     conn, current["project_id"], result["instance_id"],
                 ):
-                    self._write_transition(conn, current, "waiting", "等待实例改配回读", {})
+                    self._write_transition(conn, current, "reconciling" if cleanup else "waiting", "等待实例改配回读",
+                                           {}, phase=current["phase"])
                     return None
                 same_instance = conn.execute(
                     f"""SELECT 1 FROM task_operations o JOIN task_runs r ON r.id=o.run_id
                        WHERE o.project_id=:project_id AND o.run_id!=:run_id AND o.state IN ('reserved','accepted')
                          AND ((r.state='reconciling' AND r.phase IS NOT NULL
                                AND (:action!='stop' OR r.phase NOT IN ('verify_set_shutdown','verify_cancel_shutdown')))
-                              OR (r.state='manual_review' AND r.phase IN {INSTANCE_RECHECK_SQL}))
+                              OR (r.state='manual_review' AND (r.phase IN {INSTANCE_RECHECK_SQL}
+                                  OR (:kind='cardless_keepalive' AND r.phase IN
+                                      ('verify_keepalive_start','keepalive_wait_stop','verify_keepalive_stop')))))
                          AND (json_extract(o.data,'$.instance_id')=:instance_id OR
                             (json_type(o.data,'$.submitted_ids')='array' AND EXISTS (
                                 SELECT 1 FROM json_each(o.data,'$.submitted_ids') AS submitted
@@ -848,10 +865,11 @@ class TaskRunner:
                             )))
                        LIMIT 1""",
                     {"project_id": current["project_id"], "run_id": current["id"], "instance_id": result["instance_id"],
-                     "action": action},
+                     "action": action, "kind": run["kind"]},
                 ).fetchone()
                 if same_instance:
-                    self._write_transition(conn, current, "waiting", "此实例仍有待回读的操作", {})
+                    self._write_transition(conn, current, "reconciling" if cleanup else "waiting", "此实例仍有待回读的操作",
+                                           {}, phase=current["phase"])
                     return None
                 if action == "rename" and conn.execute(
                     """SELECT 1 FROM task_operations o JOIN task_runs r ON r.id=o.run_id
@@ -893,7 +911,7 @@ class TaskRunner:
 
     def _operation_result(
         self, run: dict, operation_id: int, op_state: str, state: str, reason: str,
-        result: dict, phase: str | None,
+        result: dict, phase: str | None, *, check_at: int | None = None,
     ) -> None:
         with storage.connect(self.store.path) as conn, storage.transaction(conn):
             op = conn.execute("SELECT * FROM task_operations WHERE id=?", (operation_id,)).fetchone()
@@ -905,7 +923,7 @@ class TaskRunner:
                 (op_state, result.get("cloud_request_id"), result.get("cloud_code"),
                  encode(json.loads(op["data"]) | result), self.store.now(), operation_id),
             )
-            self._write_transition(conn, current, state, reason, result, phase=phase)
+            self._write_transition(conn, current, state, reason, result, phase=phase, check_at=check_at)
 
     def _last_operation(self, run: dict) -> dict:
         with storage.connect(self.store.path) as conn:

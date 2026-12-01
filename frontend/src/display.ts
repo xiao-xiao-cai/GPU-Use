@@ -1,14 +1,16 @@
 import { computed, onScopeDispose, shallowRef, watch, type Ref } from 'vue'
 import { readSnapshot, type CardlessProfile, type Instance, type Run, type Snapshot } from './api/client'
 
-const date = new Intl.DateTimeFormat('zh-CN', {
+const dateOptions: Intl.DateTimeFormatOptions = {
   timeZone: 'Asia/Shanghai',
   month: '2-digit',
   day: '2-digit',
   hour: '2-digit',
   minute: '2-digit',
   hourCycle: 'h23',
-})
+}
+const date = new Intl.DateTimeFormat('zh-CN', dateOptions)
+const dateWithSeconds = new Intl.DateTimeFormat('zh-CN', { ...dateOptions, second: '2-digit' })
 
 const localDate = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai',
@@ -20,8 +22,8 @@ const localDate = new Intl.DateTimeFormat('sv-SE', {
   hourCycle: 'h23',
 })
 
-export function timeLabel(timestamp?: number | null) {
-  return timestamp && Number.isFinite(timestamp) ? date.format(timestamp * 1000) : '—'
+export function timeLabel(timestamp?: number | null, showSeconds = false) {
+  return timestamp && Number.isFinite(timestamp) ? (showSeconds ? dateWithSeconds : date).format(timestamp * 1000) : '—'
 }
 
 export function localInput(timestamp: number) {
@@ -42,7 +44,8 @@ export function reviewingShutdown(run: Run) {
 
 export function awaitingInstanceReview(run: Run) {
   return run.state === 'manual_review'
-    && ['verify_start', 'verify_stop', 'verify_reboot', 'verify_rename', 'verify_terminate', 'verify_resize', 'verify_create', 'manual_bind', 'verify_cfs']
+    && ['verify_start', 'verify_stop', 'verify_reboot', 'verify_rename', 'verify_terminate', 'verify_resize', 'verify_create', 'manual_bind', 'verify_cfs',
+      'verify_keepalive_start', 'keepalive_wait_stop', 'verify_keepalive_stop']
       .includes(run.phase ?? '')
 }
 

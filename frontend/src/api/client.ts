@@ -213,7 +213,7 @@ export interface Point {
   value: number | null
 }
 
-export type TaskKind = 'stock' | 'start' | 'acquire' | 'stop' | 'shutdown' | 'inspection'
+export type TaskKind = 'stock' | 'start' | 'acquire' | 'stop' | 'shutdown' | 'inspection' | 'cardless_keepalive'
 export type InstanceActionKind = 'start' | 'stop' | 'shutdown' | 'cancel_shutdown' | 'reboot' | 'rename'
 export type Channel = 'site' | 'feishu' | 'email'
 export type NotificationEvent = 'acquisition_succeeded' | 'acquisition_expired' | 'shutdown_result' | 'task_result' | 'idle'
@@ -260,11 +260,13 @@ export interface AutomationRule extends AutomationRuleDraft, Zone {
   warning: string | null
 }
 
-export interface Schedule {
+export interface CalendarSchedule {
   type: 'once' | 'daily' | 'weekly' | 'interval'
   at: number
   interval_seconds?: number
 }
+
+export type Schedule = CalendarSchedule | { type: 'before_release'; lead_seconds: number }
 
 export interface ComputeSpec extends Zone {
   gpu_model: string
@@ -304,7 +306,7 @@ export interface TaskDraft {
   project_id: string
   kind: TaskKind
   schedule: Schedule
-  window_seconds: number
+  window_seconds?: number
   config: TaskConfig
   channels: Channel[]
   notification_events?: NotificationEvent[]
@@ -366,6 +368,11 @@ export interface Run {
   result?: (Record<string, unknown> & {
     shutdown_review?: ShutdownReview
     actual_stop_at?: number
+    release_time_before?: number | null
+    release_time_after?: number | null
+    keepalive_started_at?: number
+    keepalive_stop_due_at?: number
+    keepalive_stop_requested_at?: number
     shutdown_cause?: string
     shutdown_cleanup_pending?: boolean
     shutdown_observation?: { checked_at: number; instance_state?: string | null; stop_time?: number | null }
@@ -401,6 +408,7 @@ export interface Run {
 
 export interface Preview {
   scheduled_at: number | null
+  release_at?: number | null
   deadline_at: number | null
   matching_instances: Instance[]
   max_price?: string | number | null

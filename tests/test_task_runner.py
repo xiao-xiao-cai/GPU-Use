@@ -1840,3 +1840,189 @@ def test_accepted_create_conflicts_and_appears_in_history_before_binding(runtime
     runner.tick()
     assert store.get_run(stop["id"])["state"] == "waiting"
     assert [call[0] for call in cloud.writes] == ["create"]
+
+
+def keepalive_target(runtime, *, release_at=NOW + 1800, **fields):
+    store, cloud, _, _ = runtime
+    target = instance(state="Stopped", region="cn-wlcb", zone="cn-wlcb-01", support_without_gpu_start=True,
+                      start_time=NOW - 10000, release_time=release_at, **fields)
+    cloud.instances_by_region = [target]
+    with storage.connect(store.path) as conn:
+        conn.execute("INSERT INTO snapshots VALUES ('instances','p1',?,?,NULL)", (json.dumps([target]), NOW))
+    definition = {"name": "回收前无卡保活", "kind": "cardless_keepalive", "project_id": "p1",
+                  "schedule": {"type": "before_release"},
+                  "config": {"instance_id": target["id"], "region": target["region"], "zone": target["zone"],
+                             "without_gpu_spec": "C"}}
+    return target, definition
+
+
+def boot_keepalive(runtime, target, task):
+    store, cloud, clock, runner = runtime
+    runner.tick()
+    runner.tick()
+    assert cloud.writes[-1] == ("start_without_gpu", target["id"], "C")
+    [run, *_] = store.list_runs(task_id=task["id"])
+    target.update(state="Running", gpu_mode="without_gpu", gpu=0, cpu=4, memory_gb=8, start_time=clock.now + 3)
+    clock.advance(3)
+    runner.tick()
+    return store.get_run(run["id"])
+
+
+def test_keepalive_schedules_two_distinct_cycles_and_uses_platform_boot_time(runtime):
+    store, cloud, clock, runner = runtime
+    target, definition = keepalive_target(runtime, release_at=NOW + 1800 + 425)
+    preview = store.preview(definition)
+    assert (preview["release_at"], preview["scheduled_at"]) == (NOW + 2225, NOW + 425)
+    task = store.create_task(definition)
+    runner.tick()
+    assert store.get_task(task["id"])["next_at"] == NOW + 300 and not cloud.writes
+    clock.advance(300)
+    runner.tick()
+    assert store.get_task(task["id"])["next_at"] == NOW + 425 and not cloud.writes
+    clock.advance(125)
+    first = boot_keepalive(runtime, target, task)
+    assert first["result"]["keepalive_stop_due_at"] == clock.now + 60
+    clock.advance(59)
+    TaskRunner(store, cloud).tick()
+    assert cloud.writes == [("start_without_gpu", "id1", "C")]
+    clock.advance(1)
+    TaskRunner(store, cloud).tick()
+    assert cloud.writes[-1] == ("stop", "id1")
+    new_release = clock.now + 7 * 86400
+    target.update(state="Stopped", stop_time=clock.now, release_time=new_release)
+    runner.tick()
+    first = store.get_run(first["id"])
+    assert first["state"] == "succeeded" and first["result"]["release_time_after"] == new_release
+    assert first["result"]["keepalive_stop_requested_at"] == first["result"]["keepalive_stop_due_at"]
+    assert store.get_task(task["id"])["status"] == "active"
+    clock.now = new_release - 1800
+    second = boot_keepalive(runtime, target, task)
+    clock.advance(60)
+    runner.tick()
+    target.update(state="Stopped", stop_time=clock.now, release_time=clock.now + 7 * 86400)
+    runner.tick()
+    assert second["id"] != first["id"] and store.get_run(second["id"])["state"] == "succeeded"
+    assert cloud.writes == [("start_without_gpu", "id1", "C"), ("stop", "id1")] * 2
+
+
+@pytest.mark.parametrize("control", ["pause", "cancel", "trash"])
+def test_keepalive_finishes_owned_stop_after_task_control(runtime, control):
+    store, cloud, clock, runner = runtime
+    target, definition = keepalive_target(runtime)
+    task = store.create_task(definition)
+    with pytest.raises(ValueError, match="已有启用中的保活"):
+        store.create_task(definition)
+    with pytest.raises(ValueError, match="按回收时间"):
+        store.trigger_task(task["id"], "manual")
+    run = boot_keepalive(runtime, target, task)
+    if control == "trash":
+        store.change_trash("p1", task["id"], task["version"], "trash")
+    else:
+        store.control_task(task["id"], control)
+    clock.advance(60)
+    TaskRunner(store, cloud).tick()
+    assert cloud.writes[-1] == ("stop", "id1")
+    target.update(state="Stopped", stop_time=clock.now, release_time=clock.now + 7 * 86400)
+    runner.tick()
+    assert store.get_run(run["id"])["state"] == "succeeded"
+    clock.advance(8 * 86400)
+    runner.tick()
+    assert len(cloud.writes) == 2
+
+
+def test_keepalive_rechecks_platform_lock_and_stops_only_same_boot(runtime, monkeypatch):
+    store, cloud, clock, runner = runtime
+    target, definition = keepalive_target(runtime)
+    run = boot_keepalive(runtime, target, store.create_task(definition))
+    original_stop = cloud.stop
+
+    def locked(instance):
+        original_stop(instance)
+        if cloud.writes.count(("stop", "id1")) == 1:
+            raise CloudError("InstanceOperationInProgress", retryable=True)
+
+    monkeypatch.setattr(cloud, "stop", locked)
+    clock.advance(60)
+    runner.tick()
+    retry = store.get_run(run["id"])
+    assert retry["phase"] == "keepalive_wait_stop"
+    clock.advance(15)
+    runner.tick()
+    assert cloud.writes.count(("stop", "id1")) == 2
+    assert store.get_run(run["id"])["phase"] == "verify_keepalive_stop"
+
+
+@pytest.mark.parametrize("restart", [True, False])
+def test_keepalive_never_stops_a_replacement_or_replays_after_backup_restore(runtime, restart):
+    store, cloud, clock, runner = runtime
+    target, definition = keepalive_target(runtime)
+    task = store.create_task(definition)
+    run = boot_keepalive(runtime, target, task)
+    if restart:
+        target.update(state="Running", start_time=clock.now + 15)
+    else:
+        with storage.connect(store.path) as conn, storage.transaction(conn):
+            mark_restored(conn, clock.now)
+    clock.advance(60)
+    TaskRunner(store, cloud).tick()
+    assert cloud.writes == [("start_without_gpu", "id1", "C")]
+    latest = store.get_run(run["id"])
+    assert latest["state"] == ("missed" if restart else "manual_review")
+    if not restart:
+        assert store.get_task(task["id"])["status"] == "paused"
+
+
+@pytest.mark.parametrize("failure", ["start_timeout", "stop_timeout", "old_release", "too_late", "no_release"])
+def test_keepalive_handles_uncertain_operations_and_missing_release_evidence(runtime, monkeypatch, failure):
+    store, cloud, clock, runner = runtime
+    release_at = {"too_late": NOW + 119, "no_release": None}.get(failure, NOW + 1800)
+    target, definition = keepalive_target(runtime, release_at=release_at)
+    task = store.create_task(definition)
+    if failure in {"too_late", "no_release"}:
+        runner.tick()
+        assert not cloud.writes
+        if failure == "too_late":
+            [missed] = store.list_runs(task_id=task["id"])
+            assert missed["state"] == "missed" and missed["business"]["attention"]
+        else:
+            assert store.list_runs(task_id=task["id"]) == []
+            assert store.get_task(task["id"])["next_at"] == NOW + 300
+        return
+    if failure == "start_timeout":
+        cloud.start_error = CloudError("transport_error", uncertain=True)
+        runner.tick()
+        runner.tick()
+        target.update(state="Running", gpu_mode="without_gpu", cpu=4, memory_gb=8, start_time=NOW + 1)
+        clock.advance(5)
+        runner.tick()
+        [run] = store.list_runs(task_id=task["id"])
+        assert run["state"] == "manual_review" and len(cloud.writes) == 1
+        assert store.get_task(task["id"])["status"] == "paused"
+        return
+
+    if failure == "stop_timeout":
+        original_stop = cloud.stop
+
+        def timeout(instance):
+            original_stop(instance)
+            raise CloudError("transport_error", uncertain=True)
+
+        monkeypatch.setattr(cloud, "stop", timeout)
+    run = boot_keepalive(runtime, target, task)
+    clock.advance(60)
+    runner.tick()
+    history = cloud.writes.copy()
+    target.update(state="Stopped", stop_time=clock.now)
+    if failure == "stop_timeout":
+        target["release_time"] = clock.now + 7 * 86400
+    clock.advance(600)
+    runner.tick()
+    assert cloud.writes == history
+    latest = store.get_run(run["id"])
+    assert latest["state"] == ("succeeded" if failure == "stop_timeout" else "manual_review")
+    if failure == "old_release":
+        assert store.get_task(task["id"])["status"] == "paused"
+        target["release_time"] = clock.now + 7 * 86400
+        store.queue_instance_recheck(run["id"])
+        runner.tick()
+        assert store.get_run(run["id"])["state"] == "succeeded" and cloud.writes == history

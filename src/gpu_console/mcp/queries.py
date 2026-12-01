@@ -120,6 +120,11 @@ class RunResult(TypedDict, total=False):
     shutdown_review: ShutdownReview
     instance_review: InstanceReview
     purchase_review: PurchaseReview
+    release_time_before: int | None
+    release_time_after: int | None
+    keepalive_started_at: int
+    keepalive_stop_due_at: int
+    keepalive_stop_requested_at: int
 
 
 class RecentOperation(TypedDict):

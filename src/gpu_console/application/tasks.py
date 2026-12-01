@@ -16,6 +16,8 @@ from gpu_console.application.purchase_options import (
     normalize_purchase_config, normalize_purchase_spec, platform_candidates, purchase_specs, verify_purchase_spec,
 )
 from gpu_console.application.task_config import (
+    KEEPALIVE_KIND,
+    KEEPALIVE_START_MARGIN,
     PURCHASE_FIELDS,
     SHUTDOWN_LEAD,
     SHUTDOWN_MINIMUM,
@@ -173,6 +175,7 @@ SCHEDULED_START_TARGET = f"""{INSTANCE_CONFIG_TARGET} AND r.task_id IS NOT NULL
 INSTANCE_RECHECK_PHASES = {"verify_start", "verify_stop", "verify_reboot", "verify_rename", "verify_terminate", "verify_resize"}
 PURCHASE_RECHECK_PHASES = {"verify_create", "manual_bind", "verify_cfs"}
 INSTANCE_RECHECK_SQL = "('verify_start','verify_stop','verify_reboot','verify_rename','verify_terminate','verify_resize')"
+KEEPALIVE_RECHECK_PHASES = {"verify_keepalive_start", "keepalive_wait_stop", "verify_keepalive_stop"}
 RUN_CONFIG_ISSUE = """(
     r.state='manual_review' AND r.phase IS NULL AND r.task_id IS NOT NULL
     AND json_type(r.result,'$.task_config_issue')='true'
@@ -204,6 +207,8 @@ RUN_NEEDS_ATTENTION = f"""(
         OR json_extract(r.result,'$.shutdown_outcome')='missed'
         OR (json_extract(r.result,'$.shutdown_confirmation')='unconfirmed' AND linked_shutdown.id IS NULL)
         OR (json_extract(r.snapshot,'$.kind')='shutdown' AND r.state IN ('failed','expired','missed'))
+        OR (json_extract(r.snapshot,'$.kind')='cardless_keepalive'
+            AND json_type(r.result,'$.keepalive_paused')='true')
     ))
 )"""
 RUN_BUSINESS_COLUMNS = f"""
@@ -487,12 +492,47 @@ def _validate_task_purchase(conn: sqlite3.Connection, body: dict, *, resolved_st
     config = definition["config"]
     if definition["kind"] == "start":
         cardless.require_snapshot_target(conn, definition["project_id"], config)
+    if definition["kind"] == KEEPALIVE_KIND:
+        cardless.require_snapshot_target(conn, definition["project_id"], config | {"boot_mode": "without_gpu"})
     if definition["kind"] == "stock":
         for zone in config["zones"]:
             catalog.resolve_compute(conn, config | zone)
     if definition["kind"] == "acquire":
         definition["config"] = normalize_purchase_config(conn, definition["project_id"], config, resolved=resolved_storage)
     return definition
+
+
+def keepalive_timing(conn: sqlite3.Connection, task: dict, now: int) -> dict:
+    snapshot = storage.snapshot(conn, "instances", task["project_id"])
+    config = task["config"]
+    release_at = next((item.get("release_time") for item in snapshot["data"]
+                       if item.get("id") == config["instance_id"] and item.get("state") == "Stopped"
+                       and item.get("project_id") == task["project_id"]
+                       and all(item.get(key) == config[key] for key in ("region", "zone"))), None)
+    release_at = release_at if not snapshot["error"] and type(release_at) is int and release_at > 0 else None
+    cutoff = release_at - KEEPALIVE_START_MARGIN if release_at is not None else None
+    planned_at = (max(now, release_at - task["schedule"]["lead_seconds"])
+                  if cutoff is not None and now <= cutoff else None)
+    return {"release_at": release_at, "planned_at": planned_at, "start_cutoff_at": cutoff}
+
+
+def require_keepalive_slot(conn: sqlite3.Connection, task: dict) -> None:
+    config = task["config"]
+    if termination_pending(conn, task["project_id"], config["instance_id"]):
+        raise ValueError("实例存在待核对的释放操作")
+    if conn.execute(
+        """SELECT 1 FROM tasks WHERE project_id=? AND status='active' AND deleted_at IS NULL AND id!=?
+           AND json_extract(definition,'$.kind')=? AND json_extract(definition,'$.config.instance_id')=?
+           LIMIT 1""", (task["project_id"], task.get("id", ""), KEEPALIVE_KIND, config["instance_id"]),
+    ).fetchone():
+        raise ValueError("该实例已有启用中的保活任务")
+    if conn.execute(
+        f"""SELECT 1 FROM task_runs r WHERE {INSTANCE_CONFIG_TARGET}
+            AND json_extract(r.snapshot,'$.kind')=:kind AND r.state='manual_review' AND r.phase IS NOT NULL
+            LIMIT 1""",
+        config | {"project_id": task["project_id"], "kind": KEEPALIVE_KIND},
+    ).fetchone():
+        raise ValueError("该实例有待核对的保活运行")
 
 
 def resolve_template(conn: sqlite3.Connection, body: dict, *, check_version: bool = True) -> dict:
@@ -633,6 +673,8 @@ def mark_restored(conn: sqlite3.Connection, restored_at: int) -> None:
     )
     for row in conn.execute("SELECT * FROM tasks WHERE next_at<=?", (restored_at,)).fetchall():
         task = task_view(row)
+        if task["kind"] == KEEPALIVE_KIND:
+            continue
         upsert_history(conn, task, task["next_at"], restored_at, "备份恢复后跳过已过的触发时间")
         next_at = next_time(task["schedule"], restored_at, inclusive=False)
         status = "completed" if task["status"] == "active" and next_at is None else task["status"]
@@ -640,6 +682,16 @@ def mark_restored(conn: sqlite3.Connection, restored_at: int) -> None:
             "UPDATE tasks SET next_at=?,status=?,updated_at=? WHERE id=?",
             (next_at, status, restored_at, task["id"]),
         )
+    conn.execute(
+        """UPDATE tasks SET status='paused',next_at=NULL,version=version+1,updated_at=?
+           WHERE status='active' AND json_extract(definition,'$.kind')=?""", (restored_at, KEEPALIVE_KIND),
+    )
+    conn.execute(
+        """UPDATE task_runs SET state='manual_review',reason='备份已恢复，请核对保活运行',
+           result=json_set(result,'$.keepalive_restored',json('true'))
+           WHERE phase IS NOT NULL AND state IN ('waiting','reconciling','manual_review')
+             AND json_extract(snapshot,'$.kind')=?""", (KEEPALIVE_KIND,),
+    )
 
 
 class TaskStore:
@@ -746,6 +798,8 @@ class TaskStore:
 
     @staticmethod
     def _next_restorable_at(conn: sqlite3.Connection, task: dict, now: int) -> int | None:
+        if task["kind"] == KEEPALIVE_KIND:
+            return now
         earliest = now + (SHUTDOWN_MINIMUM if task["kind"] == "shutdown" else 1)
         next_at = next_time(task["schedule"], earliest)
         # A shutdown may have been enqueued ahead of its scheduled time.
@@ -797,6 +851,8 @@ class TaskStore:
         task_id = uuid.uuid4().hex
         with storage.connect(self.path) as conn, storage.transaction(conn):
             definition = resolve_template(conn, body)
+            if definition["kind"] == KEEPALIVE_KIND:
+                require_keepalive_slot(conn, definition)
             next_at = self._valid_initial_time(definition, now)
             conn.execute(
                 """INSERT INTO tasks(id,project_id,status,version,definition,next_at,created_at,updated_at)
@@ -822,7 +878,10 @@ class TaskStore:
                     raise ValueError("任务配置或版本已变化，请重新预览后保存")
             next_at = existing["next_at"]
             status = existing["status"]
-            if existing["schedule"] != definition["schedule"]:
+            if definition["kind"] == KEEPALIVE_KIND:
+                if status == "active" and next_at is not None:
+                    next_at = now
+            elif existing["schedule"] != definition["schedule"]:
                 next_at = self._valid_initial_time(definition, now)
                 status = "active" if status == "completed" else status
             conn.execute(
@@ -842,6 +901,10 @@ class TaskStore:
             raise ValueError("已取消的任务无法编辑")
         if existing["project_id"] != definition["project_id"] or existing["kind"] != definition["kind"]:
             raise ValueError("修改项目或任务类型时请新建任务")
+        if existing["kind"] == KEEPALIVE_KIND and any(
+            existing["config"][field] != definition["config"][field] for field in ("instance_id", "region", "zone")
+        ):
+            raise ValueError("修改保活目标实例时请新建任务")
 
     @staticmethod
     def _resolve_task_config_issues(conn: sqlite3.Connection, task: dict, now: int) -> None:
@@ -861,6 +924,8 @@ class TaskStore:
 
     @staticmethod
     def _valid_initial_time(definition: dict, now: int) -> int:
+        if definition["kind"] == KEEPALIVE_KIND:
+            return now
         earliest = now + 300 if definition["kind"] == "shutdown" else now - 60
         scheduled_at = next_time(definition["schedule"], earliest)
         if scheduled_at is None or run_deadline(definition, scheduled_at) < now:
@@ -875,7 +940,11 @@ class TaskStore:
             storage.transaction(conn) if task_id is not None else nullcontext()
         ):
             snapshot = resolve_template(conn, body)
+            keepalive = snapshot["kind"] == KEEPALIVE_KIND
+            timing = keepalive_timing(conn, snapshot, now) if keepalive else {}
             if task_id is None:
+                if keepalive:
+                    require_keepalive_slot(conn, snapshot)
                 scheduled_at = self._valid_initial_time(snapshot, now)
             else:
                 existing = self._task(conn, text(task_id, "任务 ID"))
@@ -900,7 +969,10 @@ class TaskStore:
                        and match_spec(item, allowed[item["region"], item["zone"]]) is not False]
         else:
             matches = [item for item in instances if item.get("id") == config.get("instance_id")]
-        deadline_at = run_deadline(snapshot, scheduled_at) if scheduled_at is not None else None
+        if keepalive:
+            scheduled_at, deadline_at = timing["planned_at"], timing["start_cutoff_at"]
+        else:
+            deadline_at = run_deadline(snapshot, scheduled_at) if scheduled_at is not None else None
         response = {
             "scheduled_at": scheduled_at, "scheduled_at_shanghai": shanghai_time(scheduled_at),
             "deadline_at": deadline_at, "deadline_at_shanghai": shanghai_time(deadline_at),
@@ -911,6 +983,8 @@ class TaskStore:
         if snapshot["kind"] == "start":
             response.update(boot_mode=config.get("boot_mode", "with_gpu"), without_gpu_spec=config.get("without_gpu_spec"),
                             shutdown_after_seconds=config.get("shutdown_after_seconds"))
+        if keepalive:
+            response.update(timing, boot_mode="without_gpu", without_gpu_spec=config["without_gpu_spec"])
         if preview_token is not None:
             response["preview_token"] = preview_token
         return response
@@ -925,13 +999,16 @@ class TaskStore:
                 raise ValueError("已取消的任务无法恢复")
             if action == "resume":
                 next_at = task["next_at"]
-                if next_at is not None and run_deadline(task, next_at) < now:
+                if task["kind"] == KEEPALIVE_KIND:
+                    require_keepalive_slot(conn, task)
+                    next_at = now
+                elif next_at is not None and run_deadline(task, next_at) < now:
                     upsert_history(conn, task, next_at, now, "暂停期间错过计划时间")
                     next_at = next_time(task["schedule"], now)
                 status = "active" if next_at is not None else "completed"
             elif action in {"pause", "cancel"}:
                 status = "paused" if action == "pause" else "canceled"
-                next_at = task["next_at"] if action == "pause" else None
+                next_at = task["next_at"] if action == "pause" and task["kind"] != KEEPALIVE_KIND else None
                 conn.execute(
                     f"""UPDATE task_runs AS r SET stopped=1,updated_at=?,
                          cancel_shutdown_on_confirmation=CASE WHEN ? THEN 1 ELSE cancel_shutdown_on_confirmation END,
@@ -968,6 +1045,8 @@ class TaskStore:
             task = self._task(conn, task_id)
             if task["deleted_at"] is not None:
                 raise TaskTrashConflict("请先从回收站恢复任务")
+            if task["kind"] == KEEPALIVE_KIND:
+                raise ValueError("保活任务按回收时间触发")
             if task["status"] in {"paused", "canceled"}:
                 raise ValueError("恢复任务后才能立即执行")
             snapshot = task_snapshot(task)
@@ -1172,6 +1251,7 @@ class TaskStore:
         with storage.connect(self.path) as conn, storage.transaction(conn):
             rows = conn.execute(
                 """SELECT * FROM tasks WHERE status='active' AND deleted_at IS NULL
+                     AND json_extract(definition,'$.kind')!='cardless_keepalive'
                      AND next_at<=?+CASE WHEN json_extract(definition,'$.kind')='shutdown' THEN ? ELSE 0 END
                    ORDER BY next_at,id LIMIT ?""",
                 (now, SHUTDOWN_LEAD, limit),
@@ -1351,19 +1431,21 @@ class TaskStore:
             ).fetchone()
             run = run_view(require_row(row, "此项目下没有该运行记录" if project_id is not None else "运行不存在"))
             phase = run["phase"]
-            if phase not in INSTANCE_RECHECK_PHASES | PURCHASE_RECHECK_PHASES:
+            if phase not in INSTANCE_RECHECK_PHASES | PURCHASE_RECHECK_PHASES | KEEPALIVE_RECHECK_PHASES:
                 raise ValueError("此运行没有待核对的实例操作")
             if run["state"] == "reconciling" and run["result"].get("instance_recheck_pending"):
                 return run
-            operation = conn.execute(
-                "SELECT action,state FROM task_operations WHERE run_id=? ORDER BY id DESC LIMIT 1", (run_id,),
-            ).fetchone()
-            actions = {"cfs_create", "cfs_resize"} if phase == "verify_cfs" else (
-                {"create"} if phase == "manual_bind" else {phase.removeprefix("verify_")}
-            )
-            if (run["state"] != "manual_review" or operation is None or operation["action"] not in actions
-                    or operation["state"] not in {"accepted", "reserved"}):
+            if run["state"] != "manual_review":
                 raise ValueError("此运行没有待核对的实例操作")
+            if phase not in KEEPALIVE_RECHECK_PHASES:
+                operation = conn.execute(
+                    "SELECT action,state FROM task_operations WHERE run_id=? ORDER BY id DESC LIMIT 1", (run_id,),
+                ).fetchone()
+                actions = {"cfs_create", "cfs_resize"} if phase == "verify_cfs" else (
+                    {"create"} if phase == "manual_bind" else {phase.removeprefix("verify_")}
+                )
+                if operation is None or operation["action"] not in actions or operation["state"] not in {"accepted", "reserved"}:
+                    raise ValueError("此运行没有待核对的实例操作")
             now = self.now()
             updated = conn.execute(
                 """UPDATE task_runs SET state='reconciling',reason='正在核对实例操作结果',

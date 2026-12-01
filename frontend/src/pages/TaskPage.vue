@@ -24,6 +24,7 @@ const kindLabels: Record<Run['kind'], string> = {
   stop: '关机',
   shutdown: '云端定时关机',
   inspection: '巡检',
+  cardless_keepalive: '回收前无卡保活',
   cancel_shutdown: '取消关机预约',
   reboot: '重启实例',
   rename: '重命名实例',
@@ -46,7 +47,7 @@ const taskLabels: Record<Task['status'], string> = {
   active: '已启用', paused: '已暂停', canceled: '已取消', completed: '已完成',
 }
 const scheduleLabels: Record<Schedule['type'], string> = {
-  once: '一次性', daily: '每天', weekly: '每周', interval: '固定间隔',
+  once: '一次性', daily: '每天', weekly: '每周', interval: '固定间隔', before_release: '按回收时间',
 }
 type RunDetail = Run & { operations?: { action: string; state: string }[]; audit?: unknown[]; start_attempts?: number }
 
@@ -616,8 +617,9 @@ function resultValue(run: Run, key: string) {
                 <strong>{{ task.name }}</strong>
                 <small class="muted">{{ kindLabels[task.kind] }} · {{ scheduleLabels[task.schedule.type] }}
                   <template v-if="task.kind === 'start'"> · {{ task.config.boot_mode === 'without_gpu' ? `无卡 ${task.config.without_gpu_spec} 档` : '有卡' }}</template>
+                  <template v-if="task.schedule.type === 'before_release'"> · 提前 {{ Number((task.schedule.lead_seconds / 60).toFixed(2)) }} 分钟</template>
                 </small>
-                <small v-if="group === 'current' && task.next_at" class="muted">下次 {{ timeLabel(task.next_at) }}</small>
+                <small v-if="group === 'current' && task.next_at" class="muted">{{ task.kind === 'cardless_keepalive' ? '下次核对' : '下次' }} {{ timeLabel(task.next_at) }}</small>
                 <small v-else-if="group === 'history' && task.last_run" class="muted">
                   最后运行 {{ timeLabel(task.last_run.updated_at) }}
                 </small>
@@ -661,7 +663,7 @@ function resultValue(run: Run, key: string) {
                         <ElDropdownItem v-if="task.status !== 'canceled'" @click="openEditor(task)">
                           {{ group === 'history' ? '重新排期' : '编辑' }}
                         </ElDropdownItem>
-                        <ElDropdownItem v-if="task.status === 'active' || task.status === 'completed'"
+                        <ElDropdownItem v-if="task.kind !== 'cardless_keepalive' && (task.status === 'active' || task.status === 'completed')"
                           @click="confirmControl(task, 'trigger')">立即执行</ElDropdownItem>
                         <ElDropdownItem v-if="task.status === 'active'" @click="confirmControl(task, 'pause')">暂停</ElDropdownItem>
                         <ElDropdownItem v-if="task.status === 'paused'" @click="confirmControl(task, 'resume')">启用</ElDropdownItem>
@@ -783,6 +785,13 @@ function resultValue(run: Run, key: string) {
           <summary>执行与核对结果</summary>
           <ElDescriptions border :column="1">
           <ElDescriptionsItem label="运行 ID"><code>{{ selected.id }}</code></ElDescriptionsItem>
+          <template v-if="selected.kind === 'cardless_keepalive'">
+            <ElDescriptionsItem v-if="selected.result?.release_time_before" label="本轮前预计回收">{{ timeLabel(selected.result.release_time_before) }}</ElDescriptionsItem>
+            <ElDescriptionsItem v-if="selected.result?.keepalive_started_at" label="实际无卡开机">{{ timeLabel(selected.result.keepalive_started_at, true) }}</ElDescriptionsItem>
+            <ElDescriptionsItem v-if="selected.result?.keepalive_stop_due_at" label="计划提交关机">{{ timeLabel(selected.result.keepalive_stop_due_at, true) }}</ElDescriptionsItem>
+            <ElDescriptionsItem v-if="selected.result?.keepalive_stop_requested_at" label="最近提交关机">{{ timeLabel(selected.result.keepalive_stop_requested_at, true) }}</ElDescriptionsItem>
+            <ElDescriptionsItem v-if="selected.result?.release_time_after" label="新的预计回收">{{ timeLabel(selected.result.release_time_after) }}</ElDescriptionsItem>
+          </template>
           <ElDescriptionsItem v-if="originalShutdownAt"
             :label="selected.kind === 'cancel_shutdown' ? '原关机预约（北京时间）' : '目标关机时间（北京时间）'">
             {{ timeLabel(originalShutdownAt) }}
@@ -872,7 +881,7 @@ function resultValue(run: Run, key: string) {
             {{ shutdownOutcomeLabels[resultValue(selected, 'shutdown_outcome')] }}
           </ElDescriptionsItem>
           <ElDescriptionsItem v-if="selected.result?.actual_stop_at" label="实际关机">
-            {{ timeLabel(selected.result.actual_stop_at) }}
+            {{ timeLabel(selected.result.actual_stop_at, selected.kind === 'cardless_keepalive') }}
             <template v-if="selected.result.shutdown_cause"> · {{ shutdownCauseLabels[selected.result.shutdown_cause] }}</template>
           </ElDescriptionsItem>
           <ElDescriptionsItem v-if="selected.result?.shutdown_cleanup_pending" label="云端预约">
@@ -903,8 +912,11 @@ function resultValue(run: Run, key: string) {
       <p v-if="confirmTarget.action === 'trigger' && confirmTarget.task.kind === 'acquire'">
         后台将使用本项目与任务配置申请实例。{{ confirmTarget.task.config.skip_if_match ? '先检查已有匹配实例。' : '已允许新建相同规格实例。' }}报价上限 ¥{{ confirmTarget.task.config.max_price }}。
       </p>
-      <p v-if="confirmTarget.action === 'pause'">后台会暂停后续尝试，继续核对在途申请，并保留本轮已登记的兜底预约。</p>
-      <p v-if="confirmTarget.action === 'trash'">
+      <p v-if="confirmTarget.task.kind === 'cardless_keepalive' && ['pause', 'trash'].includes(confirmTarget.action)">
+        后台停止后续保活，继续核对在途开机并关闭本任务已启动的无卡实例。
+      </p>
+      <p v-else-if="confirmTarget.action === 'pause'">后台会暂停后续尝试，继续核对在途申请，并保留本轮已登记的兜底预约。</p>
+      <p v-else-if="confirmTarget.action === 'trash'">
         删除后停止后续调度，后台会核对在途操作并撤销本任务持有的预约。任务可在 7 天内恢复。
       </p>
       <p v-if="confirmTarget.action === 'restore'">有未来计划的任务会恢复为暂停，已结束的任务回到历史任务。</p>

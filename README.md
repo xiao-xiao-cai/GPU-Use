@@ -84,6 +84,12 @@ docker compose exec web gpu-admin passwd
 
 MCP `gpu_start_instance` 与开机任务的 `config` 接受 `boot_mode=without_gpu` 和 `without_gpu_spec`，默认按有卡模式启动。开机任务可用 `shutdown_after_seconds` 配置运行时长，或用 `shutdown_at` 设置关机时刻。
 
+### 回收前无卡保活
+
+在「任务中心 → 创建任务」选择「回收前无卡保活」，指定支持无卡开机的按量实例和档位。后台按平台的 `ReleaseTime` 调度，默认提前 30 分钟，可设为 15 分钟至 24 小时。实例处于关机状态且距回收至少 2 分钟时尝试无卡启动，从平台确认的本轮开机时间起满 60 秒提交关机。后台确认关机且回收时间延后后继续安排下一轮。暂停或移入回收站后，已经确认归属的本轮仍会完成关机。操作锁可能延后关机，实际时间和待核对项可在运行详情查看。该任务处理按量实例连续关机后的回收周期，欠费导致的回收按平台规则处理。[平台回收规则](https://www.compshare.cn/docs/operation/charge/recycle)
+
+MCP 通过 `gpu_preview_task` 和 `gpu_create_task` 创建 `kind: "cardless_keepalive"` 的任务。定义包含 `schedule: {"type": "before_release", "lead_seconds": 1800}` 及 `config: {"instance_id": "示例实例ID", "without_gpu_spec": "C"}`。档位取自项目实例详情的 `cardless_profiles`。通过 `gpu_list_runs` 和 `gpu_get_run` 查看本轮前后的回收时间、实际开机时间、计划提交与实际关机时间。
+
 「实例总览 → 已释放」保留最后能确认的规格和释放回执，可回查保留期内的监控、成本和用量。「独立存储」列出数据盘和云存储 Pro，包括未挂载的资源。后台每 5 分钟回读资源和挂载关系，每天刷新账号报价，每周刷新标准价。容量或计费规格变化时提前询价，当前价格旁标明来源。独立数据盘在未挂载时仍按平台规则计费。
 
 占卡试算按最迟开训时间和准备缓冲回放近七天库存，从达到历史库存门槛的候选中比较提前持有和训练费用。输入费率须采用同一算力费用口径。MCP 对应工具为 `gpu_get_cost_summary` 和 `gpu_plan_gpu_rental`，两者只读。
